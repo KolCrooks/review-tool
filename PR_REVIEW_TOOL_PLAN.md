@@ -1,0 +1,514 @@
+# Zed → PR Review Tool Fork
+
+## Vision
+
+Fork Zed into a dedicated PR review tool that keeps the best parts of Zed (themes, editor panes, LSP, tree-sitter highlighting) and adds purpose-built PR review features: a PR list panel, PR detail view, one-click checkout + AI-guided review tour, inline GitHub comments, and semantic diff via [sem](https://github.com/Ataraxy-Labs/sem).
+
+---
+
+## Part 1: Codebase Pruning
+
+### What We Keep
+
+| Capability | Crates |
+|---|---|
+| UI framework | `gpui`, `gpui_*`, `ui`, `ui_*`, `component`, `story` |
+| Editor core | `editor`, `text`, `rope`, `multi_buffer`, `buffer_diff`, `streaming_diff`, `sum_tree` |
+| Language / LSP / Tree-sitter | `language`, `languages`, `lsp`, `language_extension` |
+| Project / FS / Git | `project`, `worktree`, `fs`, `git`, `git_hosting_providers` |
+| Workspace / Panels / Dock | `workspace`, `panel`, `sidebar` |
+| Theme / Settings | `theme`, `theme_extension`, `theme_selector`, `settings`, `settings_ui`, `settings_json` |
+| Search / Navigation | `search`, `file_finder`, `outline`, `outline_panel`, `project_panel`, `project_symbols`, `go_to_line` |
+| Git UI (existing diff views) | `git_ui`, `git_graph` |
+| Extensions (loads LSPs + themes) | `extension`, `extension_host`, `language_extension`, `theme_extension` |
+| Markdown rendering | `markdown`, `markdown_preview`, `html_to_markdown` |
+| Infrastructure | `client`, `http_client`, `http_client_tls`, `reqwest_client`, `rpc`, `proto`, `db`, `migrator`, `sqlez`, `sqlez_macros`, `paths`, `util`, `util_macros`, `collections`, `net`, `clock`, `time_format`, `fuzzy` |
+| UI components | `picker`, `menu`, `command_palette`, `breadcrumbs`, `title_bar`, `platform_title_bar`, `quick_action_bar`, `tab_switcher`, `activity_indicator`, `file_icons`, `icons`, `assets` |
+| Terminal | `terminal`, `terminal_view` |
+| Misc | `diagnostics`, `snippet`, `snippet_provider`, `feature_flags`, `release_channel`, `zed_actions`, `node_runtime`, `session`, `system_specs`, `encoding_selector`, `line_ending_selector`, `language_selector` |
+
+### Phase 1 — Trivial Removals
+
+Comment out `init()` calls in `crates/zed/src/main.rs`, remove from workspace `Cargo.toml` members, delete crate directories.
+
+| Feature | Crates to remove |
+|---|---|
+| Collaboration | `collab`, `collab_ui`, `call`, `channel`, `livekit_api`, `livekit_client` |
+| Vim | `vim`, `vim_mode_setting` |
+| Journal | `journal` |
+| Auto-update | `auto_update`, `auto_update_ui`, `auto_update_helper` |
+| REPL / Tasks | `repl`, `task`, `tasks_ui` |
+| Debugging | `dap`, `dap_adapters`, `debugger_ui`, `debugger_tools`, `debug_adapter_extension` |
+| Feedback / Onboarding | `feedback`, `onboarding`, `ai_onboarding` |
+| Storybook / Previews | `storybook`, `component_preview`, `csv_preview`, `svg_preview`, `image_viewer` |
+
+### Phase 2 — AI / LLM Removal
+
+| Feature | Crates to remove |
+|---|---|
+| Agent system | `agent`, `agent_ui`, `agent_settings`, `agent_servers`, `acp_thread`, `acp_tools` |
+| Copilot | `copilot`, `copilot_chat`, `copilot_ui` |
+| Edit prediction | `edit_prediction`, `edit_prediction_ui`, `edit_prediction_cli`, `edit_prediction_context`, `edit_prediction_types` |
+| LLM infra | `language_model`, `language_models` |
+| LLM providers | `anthropic`, `bedrock`, `codestral`, `deepseek`, `google_ai`, `lmstudio`, `mistral`, `ollama`, `open_ai`, `open_router`, `x_ai` |
+| Web search | `web_search`, `web_search_providers` |
+| Prompt / Eval | `prompt_store`, `zeta_prompt`, `eval`, `eval_cli`, `eval_utils` |
+| Context server | `context_server`, `assistant_text_thread`, `assistant_slash_command`, `assistant_slash_commands` |
+
+### Phase 3 — Cloud / Remote
+
+| Feature | Crates to remove |
+|---|---|
+| Remote dev | `remote`, `remote_server`, `remote_connection`, `dev_container` |
+| Zed cloud | `cloud_api_client`, `cloud_api_types`, `cloud_llm_client`, `credentials_provider` |
+| Telemetry | Stub `telemetry` + `telemetry_events` (too many callsites to delete outright — disable network sending) |
+| Misc | `crashes` (stub), `audio`, `denoise`, `vercel` |
+
+### Estimated Impact
+
+- ~50 crates removed
+- ~30-35% reduction in compiled code
+- Significant build time improvement
+
+---
+
+## Part 2: New Crates
+
+| Crate | Purpose |
+|---|---|
+| `github_api` | Typed GitHub REST API client — PRs, comments, reviews, checks |
+| `pr_panel` | Left dock panel listing open PRs for the repo |
+| `pr_detail` | Workspace tab item rendering full PR info (body, checks, timeline) |
+| `review_session` | Shared state for an active review (PR data, comments, sem diff, tour) |
+| `review_tour` | Right dock panel — AI-generated guided walkthrough of PR changes |
+| `review_llm` | Minimal single-provider LLM client for tour generation |
+| `sem_diff` | Wrapper around `sem-core` for semantic entity-level diffing |
+
+---
+
+## Part 3: Feature Design
+
+### Feature 1 — PR List Panel (Left Sidebar)
+
+**Goal**: Show open PRs for the current repo in a left dock panel.
+
+**How it works**:
+1. On workspace open, read git remote URL → extract `owner/repo` (existing logic in `git/src/remote.rs`)
+2. Authenticate via `GITHUB_TOKEN` env var (existing pattern in `http_client/src/github.rs`)
+3. Fetch `GET /repos/{owner}/{repo}/pulls?state=open` via `github_api` crate
+4. Render as a scrollable list: PR number, title, author avatar, labels, review status
+5. Refresh on timer (configurable) or manual refresh button
+6. Filter/sort controls: by author, label, review status, date
+
+**Implementation pattern**: Follows `crates/project_panel/` exactly — implements `Panel`, `Render`, `EventEmitter<PanelEvent>`, `Focusable`. Activation priority 1 (after project panel at 0).
+
+**Key types**:
+```rust
+struct PrPanel {
+    pull_requests: Vec<PullRequest>,
+    selected_index: Option<usize>,
+    loading: bool,
+    filter: PrFilter,
+    github_client: Arc<GitHubApiClient>,
+}
+
+struct PullRequest {
+    number: u64,
+    title: String,
+    author: GitHubUser,
+    head_ref: String,
+    base_ref: String,
+    labels: Vec<Label>,
+    review_status: ReviewStatus, // Approved, ChangesRequested, Pending
+    created_at: DateTime<Utc>,
+    body: String,
+    additions: u32,
+    deletions: u32,
+    changed_files: u32,
+}
+```
+
+---
+
+### Feature 2 — PR Detail View
+
+**Goal**: Clicking a PR opens a tab showing the full PR info like the GitHub PR page.
+
+**How it works**:
+1. PR panel click emits event → workspace opens a `PrDetailView` tab
+2. `PrDetailView` implements the `Item` trait (workspace tab system)
+3. Fetches full PR data, review comments, check runs, and timeline events
+4. Renders as a scrollable view with sections:
+   - Header: title, number, state badge, author
+   - Body: rendered as markdown (reuse `crates/markdown/`)
+   - Labels, assignees, reviewers
+   - CI/check status with pass/fail indicators
+   - File change summary (N files, +A/-D lines)
+   - Comment/review thread timeline
+5. "Review this PR" button at the top triggers checkout (Feature 3)
+
+**Reference**: `crates/git_ui/src/commit_view.rs` — renders commit details with markdown, author info, avatars. Very close to what we need.
+
+**GitHub API endpoints**:
+- `GET /repos/{owner}/{repo}/pulls/{number}` — full PR data
+- `GET /repos/{owner}/{repo}/pulls/{number}/reviews` — reviews
+- `GET /repos/{owner}/{repo}/pulls/{number}/comments` — inline comments
+- `GET /repos/{owner}/{repo}/issues/{number}/comments` — conversation comments
+- `GET /repos/{owner}/{repo}/commits/{sha}/check-runs` — CI status
+
+---
+
+### Feature 3 — Checkout + Review Mode
+
+**Goal**: One button to check out the PR branch and enter review mode.
+
+**How it works**:
+1. "Review" button in PR detail view triggers:
+   - `jj git fetch` then `jj new {remote_bookmark}` (respecting user's jj preference)
+   - Fallback: `git fetch origin pull/{number}/head:pr-{number} && git checkout pr-{number}`
+2. After checkout completes:
+   - Refresh worktree to detect new/changed files
+   - Create a `ReviewSession` global entity storing PR metadata + state
+   - Open `ProjectDiff` view (existing in `git_ui`) with `DiffType::MergeBase { base_ref }` comparing PR base to head
+   - Open AI Tour panel (Feature 4) on the right dock
+   - Show "Reviewing PR #N" indicator in the title bar
+3. "End Review" button tears down session, optionally switches back to previous branch
+
+**Review session state** (global entity via `App`):
+```rust
+struct ReviewSession {
+    pull_request: PullRequest,
+    base_ref: String,
+    head_ref: String,
+    github_comments: Vec<GitHubReviewComment>,
+    local_comments: Vec<LocalReviewComment>,
+    sem_diff: Option<SemDiffResult>,
+    tour: Option<ReviewTour>,
+    diff_mode: DiffMode, // Git | Semantic
+}
+
+enum DiffMode {
+    Git,       // Standard line-based diff
+    Semantic,  // sem entity-level diff
+}
+```
+
+---
+
+### Feature 4 — AI Tour Panel (Right Sidebar)
+
+**Goal**: An AI-generated guided walkthrough of the PR changes that helps reviewers understand what changed and why.
+
+**How it works**:
+1. On review session start, compute semantic diff via `sem-core` (Feature 6)
+2. Send sem output + file context to an LLM with a structured prompt:
+   - "Here are the semantic changes in this PR. Create a tour that walks a reviewer through the changes in a logical order. Group related changes together. For each step, explain what changed and why it matters."
+3. Parse LLM response into `TourStep` list
+4. Render as a step-by-step panel in the right dock
+
+**Tour structure**:
+```rust
+struct ReviewTour {
+    steps: Vec<TourStep>,
+    current_step: usize,
+    generating: bool,
+}
+
+struct TourStep {
+    title: String,                          // "Added rate limiting to API handler"
+    explanation: String,                    // AI-generated markdown explanation
+    file_ranges: Vec<(PathBuf, Range<u32>)>, // Code locations to highlight
+    entity_changes: Vec<SemEntityChange>,   // Semantic entities involved
+    change_type: ChangeCategory,            // Addition, Modification, Refactor, etc.
+}
+```
+
+**Panel UI**:
+- Numbered step list in the panel
+- Click a step → editor navigates to the relevant file/range and highlights
+- "Next" / "Previous" buttons (also keyboard shortcuts)
+- Each step shows its markdown explanation
+- Expand/collapse for details
+- "Regenerate" button to re-run the tour
+
+**LLM integration** (`review_llm` crate):
+- Minimal: one provider, one API call pattern
+- Settings: `review_tool.llm_provider` (anthropic/openai), `review_tool.api_key`, `review_tool.model`
+- Streaming response into the panel as it generates
+
+**Navigation**: Clicking a tour step dispatches an action that:
+1. Opens the file via `workspace.open_path()`
+2. Scrolls to the range via `editor.scroll_to_anchor()`
+3. Highlights changed lines via `editor.highlight_ranges()`
+
+---
+
+### Feature 5 — Inline PR Comments
+
+**Goal**: See existing GitHub PR comments inline in the editor and post new ones.
+
+**Reading comments (GitHub → Editor)**:
+1. On review session start, fetch all PR review comments from GitHub API
+2. Each comment has `path`, `line`, `side`, `body` — map to buffer `Anchor` positions using the diff's file/line mapping
+3. Render as `CustomBlock` entries via the editor's `BlockMap` (existing in `editor/src/display_map/block_map.rs`)
+4. Each block shows: author avatar, timestamp, markdown body, reply count
+5. Threaded replies shown nested under parent comment
+6. Refresh on interval or manual trigger
+
+**Writing comments (Editor → GitHub)**:
+1. User clicks "Comment" button on a diff hunk (extend existing `render_diff_review_button()` in editor)
+2. Opens inline editor overlay (extend existing `DiffReviewOverlay` system in `editor/src/editor.rs`)
+3. On submit:
+   - `POST /repos/{owner}/{repo}/pulls/{number}/comments` with `path`, `line`, `body`, `commit_id`, `side`
+   - Optimistically render in editor
+   - Update on API confirmation
+4. Support "Start Review" / "Submit Review" workflow (batch comments into a review)
+
+**Existing code to extend**:
+- `StoredReviewComment` in `editor/src/editor.rs` — currently local-only, extend to sync with GitHub
+- `DiffReviewOverlay` — the inline comment editor UI already exists
+- `EditorEvent::ReviewCommentsChanged` — event system already wired
+- `render_diff_review_overlay()` — rendering pipeline exists
+
+The main work is bridging the existing local comment system to GitHub's API.
+
+---
+
+### Feature 6 — Semantic Diff Toggle (sem)
+
+**Goal**: Toggle between git's line-based diff and sem's entity-level diff. Always use sem for the AI tour.
+
+**sem integration** (`sem_diff` crate):
+- Add `sem-core` as a Rust dependency (it's published as a library crate)
+- Wrap its API to produce `SemDiffResult`:
+  ```rust
+  struct SemDiffResult {
+      entities: Vec<SemEntityChange>,
+  }
+
+  struct SemEntityChange {
+      name: String,              // "handle_request"
+      kind: EntityKind,          // Function, Method, Class, Struct, etc.
+      status: EntityStatus,      // Added, Modified, Deleted, Renamed, Moved
+      file_path: PathBuf,
+      old_range: Option<Range<u32>>,
+      new_range: Option<Range<u32>>,
+      similarity: Option<f64>,   // For renames: similarity score
+  }
+  ```
+- Fallback: if library integration is difficult, shell out to `sem diff --format json` and parse the output
+
+**Toggle UI**:
+- Add a toggle button in the `ProjectDiff` toolbar: `[Git Diff] [Semantic Diff]`
+- Also available in individual file diff view headers
+- Keyboard shortcut to toggle
+
+**Semantic diff rendering**:
+- Group hunks by entity instead of by contiguous line ranges
+- Each entity gets a collapsible section header: `fn handle_request (Modified)`
+- Inside: only substantive changes (sem filters cosmetic/whitespace noise)
+- Use existing `CustomBlock` system for entity headers
+- Color-coded by status: green (added), yellow (modified), red (deleted), blue (renamed/moved)
+
+**AI tour integration**:
+- Tour generation (Feature 4) always uses sem output regardless of toggle state
+- Sem's entity-level understanding gives the LLM structured signal about what changed
+- The JSON output from sem becomes the primary input to the tour prompt
+
+---
+
+## Part 4: Implementation Checklist
+
+### Phase 0 — Prune Codebase
+
+- [ ] Fork the repo, set up new remote
+- [ ] **Phase 1 removals** — trivial
+  - [ ] Remove `collab`, `collab_ui`, `call`, `channel`, `livekit_api`, `livekit_client`
+
+  - [ ] Remove `vim`, `vim_mode_setting`
+  - [ ] Remove `journal`
+  - [ ] Remove `auto_update`, `auto_update_ui`, `auto_update_helper`
+  - [ ] Remove `repl`, `task`, `tasks_ui`
+  - [ ] Remove `dap`, `dap_adapters`, `debugger_ui`, `debugger_tools`, `debug_adapter_extension`
+  - [ ] Remove `feedback`, `onboarding`, `ai_onboarding`
+  - [ ] Remove `storybook`, `component_preview`, `csv_preview`, `svg_preview`, `image_viewer`
+  - [ ] Comment out corresponding `init()` calls in `crates/zed/src/main.rs`
+  - [ ] Remove from workspace `Cargo.toml` members list
+  - [ ] Fix any compilation errors from dangling references
+  - [ ] Verify build succeeds
+- [ ] **Phase 2 removals** — AI/LLM
+  - [ ] Remove agent system crates (6 crates)
+  - [ ] Remove copilot crates (3 crates)
+  - [ ] Remove edit prediction crates (5 crates)
+  - [ ] Remove `language_model`, `language_models`
+  - [ ] Remove all LLM provider crates (11 crates)
+  - [ ] Remove `web_search`, `web_search_providers`
+  - [ ] Remove `prompt_store`, `zeta_prompt`, `eval`, `eval_cli`, `eval_utils`
+  - [ ] Remove `context_server`, `assistant_text_thread`, `assistant_slash_command`, `assistant_slash_commands`
+  - [ ] Fix compilation errors (agent_settings references in git_ui, etc.)
+  - [ ] Verify build succeeds
+- [ ] **Phase 3 removals** — cloud/remote
+  - [ ] Remove `remote`, `remote_server`, `remote_connection`, `dev_container`
+  - [ ] Remove `cloud_api_client`, `cloud_api_types`, `cloud_llm_client`, `credentials_provider`
+  - [ ] Stub `telemetry` + `telemetry_events` (keep interfaces, disable sending)
+  - [ ] Remove `crashes` or stub it
+  - [ ] Remove `audio`, `denoise`, `vercel`
+  - [ ] Fix compilation errors
+  - [ ] Verify build succeeds
+- [ ] Rename binary/branding (app name, bundle ID, icons)
+- [ ] Verify full build + launch of pruned app
+
+### Phase 1 — GitHub API + PR List Panel
+
+- [ ] Create `crates/github_api/` crate
+  - [ ] GitHub REST API client with typed endpoints
+  - [ ] Auth via `GITHUB_TOKEN` env var
+  - [ ] PR list endpoint: `GET /repos/{owner}/{repo}/pulls`
+  - [ ] PR detail endpoint: `GET /repos/{owner}/{repo}/pulls/{number}`
+  - [ ] PR comments endpoint: `GET /repos/{owner}/{repo}/pulls/{number}/comments`
+  - [ ] PR reviews endpoint: `GET /repos/{owner}/{repo}/pulls/{number}/reviews`
+  - [ ] Check runs endpoint: `GET /repos/{owner}/{repo}/commits/{sha}/check-runs`
+  - [ ] Issue comments endpoint: `GET /repos/{owner}/{repo}/issues/{number}/comments`
+  - [ ] Post comment endpoint: `POST /repos/{owner}/{repo}/pulls/{number}/comments`
+  - [ ] Submit review endpoint: `POST /repos/{owner}/{repo}/pulls/{number}/reviews`
+  - [ ] Rate limiting / pagination support
+  - [ ] Error handling (auth failures, network errors, rate limits)
+- [ ] Create `crates/pr_panel/` crate
+  - [ ] Implement `Panel` trait (position: Left, priority: 1)
+  - [ ] Implement `Render` with PR list UI
+  - [ ] Implement `Focusable` + `EventEmitter<PanelEvent>`
+  - [ ] Auto-detect owner/repo from git remote
+  - [ ] Fetch + display open PRs on workspace open
+  - [ ] PR list items: number, title, author avatar, labels, review status, age
+  - [ ] Click to select, double-click/Enter to open PR detail
+  - [ ] Refresh button + auto-refresh timer
+  - [ ] Filter controls: author, label, review status, search text
+  - [ ] Sort controls: newest, oldest, most commented, recently updated
+  - [ ] Loading/error states
+  - [ ] Empty state when no PRs
+  - [ ] Register panel in `crates/zed/src/main.rs` initialization
+  - [ ] Add settings: `pr_panel.auto_refresh_interval`, `pr_panel.default_filter`
+
+### Phase 2 — PR Detail View + Checkout
+
+- [ ] Create `crates/pr_detail/` crate
+  - [ ] Implement `Item` trait for workspace tab
+  - [ ] Fetch full PR data on open
+  - [ ] Render PR header: title, number, state badge (open/closed/merged), author
+  - [ ] Render PR body as markdown (use `crates/markdown/`)
+  - [ ] Render labels, assignees, reviewers section
+  - [ ] Render CI/check status with pass/fail/pending indicators
+  - [ ] Render file change summary: N files changed, +A -D lines
+  - [ ] Render comment/review timeline
+  - [ ] "Review this PR" button
+  - [ ] Register as openable item in workspace
+- [ ] Create `crates/review_session/` crate
+  - [ ] `ReviewSession` entity (global state for active review)
+  - [ ] Store PR metadata, comments, diff mode, tour state
+  - [ ] Emit events on session start/end/update
+  - [ ] "End Review" action to tear down session
+- [ ] Implement checkout flow
+  - [ ] Detect VCS tool (jj vs git) from environment
+  - [ ] jj path: `jj git fetch` + `jj new {bookmark}`
+  - [ ] git path: `git fetch origin pull/{n}/head:pr-{n}` + `git checkout pr-{n}`
+  - [ ] Show progress indicator during fetch/checkout
+  - [ ] Handle errors (dirty worktree, conflicts, network)
+  - [ ] After checkout: refresh worktree, create ReviewSession
+  - [ ] Open `ProjectDiff` with `DiffType::MergeBase` comparing base..head
+  - [ ] Show "Reviewing PR #N" in title bar
+  - [ ] Open AI Tour panel (once Feature 4 exists)
+
+### Phase 3 — Inline Comments (Read Path)
+
+- [ ] Extend `crates/editor/` for GitHub comment display
+  - [ ] Map GitHub comment `(path, line, side)` to buffer `Anchor` positions
+  - [ ] Create `GitHubCommentBlock` rendering: avatar, author, timestamp, markdown body
+  - [ ] Insert as `CustomBlock` via `BlockMap` with `BlockPlacement::Below`
+  - [ ] Thread support: nest replies under parent comment
+  - [ ] Distinguish resolved vs unresolved comment threads
+  - [ ] "Resolve" / "Unresolve" button on threads
+  - [ ] Style: visually distinct from code (background color, border)
+  - [ ] Collapse/expand individual threads
+  - [ ] Comment count indicator in file tab or gutter
+
+### Phase 4 — Semantic Diff (sem)
+
+- [ ] Create `crates/sem_diff/` crate
+  - [ ] Add `sem-core` as dependency (or shell out to `sem` CLI as fallback)
+  - [ ] `SemDiffProvider` API: takes base + head content/refs → `SemDiffResult`
+  - [ ] `SemEntityChange` type: name, kind, status, file path, ranges, similarity
+  - [ ] Compute semantic diff for all changed files in a PR
+  - [ ] Cache results per review session
+- [ ] Integrate into diff views
+  - [ ] Add `DiffMode` toggle button to `ProjectDiff` toolbar
+  - [ ] Add toggle to individual file diff view headers
+  - [ ] Keyboard shortcut for toggle
+  - [ ] Semantic mode rendering: group by entity, collapsible sections
+  - [ ] Entity header blocks: `fn name (Status)` with color coding
+  - [ ] Filter cosmetic-only changes in semantic mode
+  - [ ] Settings: `review_tool.default_diff_mode`
+
+### Phase 5 — AI Tour Panel
+
+- [ ] Create `crates/review_llm/` crate
+  - [ ] Minimal LLM client: single-provider HTTP calls
+  - [ ] Support Anthropic Claude and OpenAI APIs
+  - [ ] Streaming response support
+  - [ ] Settings: `review_tool.llm_provider`, `review_tool.api_key`, `review_tool.model`
+- [ ] Create `crates/review_tour/` crate
+  - [ ] Implement `Panel` trait (position: Right, priority: 2)
+  - [ ] On review session start:
+    - [ ] Compute sem diff (from Phase 4)
+    - [ ] Build prompt with sem output + file context
+    - [ ] Stream LLM response → parse into `TourStep` list
+  - [ ] Tour step UI: numbered list with title + explanation
+  - [ ] Click step → navigate editor to file/range + highlight
+  - [ ] "Next" / "Previous" navigation buttons
+  - [ ] Keyboard shortcuts for step navigation
+  - [ ] Markdown rendering for explanations
+  - [ ] Loading/streaming state while generating
+  - [ ] "Regenerate Tour" button
+  - [ ] Error state if LLM call fails (missing API key, etc.)
+  - [ ] Register panel in initialization
+
+### Phase 6 — Inline Comments (Write Path)
+
+- [ ] Extend inline comment system for posting to GitHub
+  - [ ] "Add Comment" button on diff hunks in review mode
+  - [ ] Inline editor overlay for typing comments (extend existing `DiffReviewOverlay`)
+  - [ ] On submit: POST to GitHub API with correct `path`, `line`, `commit_id`, `side`
+  - [ ] Optimistic local rendering before API confirmation
+  - [ ] Error handling: retry on failure, show error inline
+  - [ ] "Start Review" workflow: batch comments into a pending review
+  - [ ] "Submit Review" action: approve / request changes / comment with all pending comments
+  - [ ] "Reply" button on existing comment threads
+  - [ ] Edit/delete own comments
+  - [ ] Sync indicator: show when comments are being submitted
+
+### Phase 7 — Polish
+
+- [ ] Keyboard shortcuts
+  - [ ] `cmd+shift+p` → open PR list panel
+  - [ ] `cmd+shift+r` → start review for selected PR
+  - [ ] `cmd+]` / `cmd+[` → next/previous tour step
+  - [ ] `cmd+shift+d` → toggle diff mode (git/semantic)
+  - [ ] `cmd+shift+c` → add inline comment at cursor
+- [ ] Settings schema
+  - [ ] `review_tool.github_token` (or env var)
+  - [ ] `review_tool.auto_refresh_interval` (seconds)
+  - [ ] `review_tool.default_diff_mode` (git/semantic)
+  - [ ] `review_tool.llm_provider` (anthropic/openai)
+  - [ ] `review_tool.llm_api_key`
+  - [ ] `review_tool.llm_model`
+  - [ ] `review_tool.tour_auto_generate` (bool)
+- [ ] Title bar integration: show "Reviewing PR #N — repo" when in review mode
+- [ ] Status bar: review session indicator with quick actions
+- [ ] Notification when new comments arrive on active PR
+- [ ] Handle PR state changes (merged, closed) during review
+- [ ] Workspace serialization: restore review session on reopen
+- [ ] Error states and empty states throughout
+- [ ] Performance: lazy-load PR details, paginate comment threads
+- [ ] Tests for GitHub API client
+- [ ] Tests for PR panel
+- [ ] Tests for review session lifecycle
+- [ ] Tests for comment sync
