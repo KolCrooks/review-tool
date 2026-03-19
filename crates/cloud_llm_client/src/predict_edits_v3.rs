@@ -19,7 +19,7 @@ pub struct RawCompletionRequest {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PredictEditsV3Request {
     #[serde(flatten)]
-    pub input: zeta_prompt::ZetaPromptInput,
+    pub input: serde_json::Value,
     #[serde(default)]
     pub trigger: PredictEditsRequestTrigger,
 }

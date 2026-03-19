@@ -1,4 +1,3 @@
-use agent_settings::AgentSettings;
 use collections::{HashMap, HashSet};
 use editor::{
     ConflictsOurs, ConflictsOursMarker, ConflictsOuter, ConflictsTheirs, ConflictsTheirsMarker,
@@ -377,7 +376,7 @@ fn render_conflict_buttons(
     editor: WeakEntity<Editor>,
     cx: &mut BlockContext,
 ) -> AnyElement {
-    let is_ai_enabled = AgentSettings::get_global(cx).enabled(cx);
+    let is_ai_enabled = false;
 
     h_flex()
         .id(cx.block_id)
@@ -534,7 +533,7 @@ pub(crate) fn register_conflict_notification(
             GitStoreEvent::ConflictsUpdated
                 | GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::StatusesChanged, _)
         );
-        if !AgentSettings::get_global(cx).enabled || !conflicts_changed {
+        if !conflicts_changed {
             return;
         }
 

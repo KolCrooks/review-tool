@@ -1,8 +1,7 @@
 use std::{path::PathBuf, sync::Arc};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use askpass::EncryptedPassword;
-use auto_update::AutoUpdater;
 use futures::{FutureExt as _, channel::oneshot, select};
 use gpui::{
     AnyWindowHandle, App, AsyncApp, DismissEvent, Entity, EventEmitter, Focusable, FontFeatures,
@@ -426,28 +425,18 @@ impl remote::RemoteClientDelegate for RemoteClientDelegate {
         version: Option<Version>,
         cx: &mut AsyncApp,
     ) -> Task<anyhow::Result<PathBuf>> {
-        let this = self.clone();
-        cx.spawn(async move |cx| {
-            AutoUpdater::download_remote_server_release(
-                release_channel,
-                version.clone(),
-                platform.os.as_str(),
-                platform.arch.as_str(),
-                move |status, cx| this.set_status(Some(status), cx),
-                cx,
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "Downloading remote server binary (version: {}, os: {}, arch: {})",
-                    version
-                        .as_ref()
-                        .map(|v| format!("{}", v))
-                        .unwrap_or("unknown".to_string()),
-                    platform.os,
-                    platform.arch,
-                )
-            })
+        let _this = self.clone();
+        cx.spawn(async move |_cx| {
+            Err(anyhow!(
+                "Remote server download not available (auto_update removed). \
+                 version: {}, os: {}, arch: {}",
+                version
+                    .as_ref()
+                    .map(|v| format!("{}", v))
+                    .unwrap_or("unknown".to_string()),
+                platform.os,
+                platform.arch,
+            ))
         })
     }
 
@@ -458,15 +447,8 @@ impl remote::RemoteClientDelegate for RemoteClientDelegate {
         version: Option<Version>,
         cx: &mut AsyncApp,
     ) -> Task<Result<Option<String>>> {
-        cx.spawn(async move |cx| {
-            AutoUpdater::get_remote_server_release_url(
-                release_channel,
-                version,
-                platform.os.as_str(),
-                platform.arch.as_str(),
-                cx,
-            )
-            .await
+        cx.spawn(async move |_cx| {
+            Err(anyhow!("Remote server release URL not available (auto_update removed)"))
         })
     }
 }

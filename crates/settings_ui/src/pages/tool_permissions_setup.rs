@@ -1,16 +1,120 @@
-use agent::{AgentTool, TerminalTool, ToolPermissionDecision};
-use agent_settings::AgentSettings;
 use gpui::{
     Focusable, HighlightStyle, ReadGlobal, ScrollHandle, StyledText, TextStyleRefinement, point,
     prelude::*,
 };
-use settings::{Settings as _, SettingsStore, ToolPermissionMode};
+use settings::{
+    Settings as _, SettingsStore, ToolPermissionMode, ToolPermissionsContent, ToolRegexRule,
+    ToolRulesContent,
+};
 use shell_command_parser::extract_commands;
 use std::sync::Arc;
 use theme::ThemeSettings;
 use ui::{Banner, ContextMenu, Divider, PopoverMenu, Severity, Tooltip, prelude::*};
 use util::ResultExt as _;
 use util::shell::ShellKind;
+
+const TERMINAL_TOOL_NAME: &str = "terminal";
+
+fn rule_matches(rule: &ToolRegexRule, input: &str) -> bool {
+    let case_sensitive = rule.case_sensitive.unwrap_or(false);
+    if let Ok(re) = if case_sensitive {
+        regex::Regex::new(&rule.pattern)
+    } else {
+        regex::RegexBuilder::new(&rule.pattern)
+            .case_insensitive(true)
+            .build()
+    } {
+        re.is_match(input)
+    } else {
+        false
+    }
+}
+
+fn rules_iter(rules: &Option<settings::ExtendingVec<ToolRegexRule>>) -> &[ToolRegexRule] {
+    match rules {
+        Some(v) => &v.0,
+        None => &[],
+    }
+}
+
+fn resolved_default(permissions: &ToolPermissionsContent) -> ToolPermissionMode {
+    permissions.default.unwrap_or_default()
+}
+
+fn resolved_tool_default(rules: &ToolRulesContent, global: ToolPermissionMode) -> ToolPermissionMode {
+    rules.default.unwrap_or(global)
+}
+
+/// Local replacement for agent::ToolPermissionDecision which was in the deleted agent crate.
+#[derive(Clone, Debug)]
+enum ToolPermissionDecision {
+    Allow,
+    Deny(String),
+    Confirm,
+}
+
+impl ToolPermissionDecision {
+    fn from_input(
+        tool_id: &str,
+        inputs: &[String],
+        permissions: &ToolPermissionsContent,
+        _shell_kind: ShellKind,
+    ) -> Self {
+        let global_default = resolved_default(permissions);
+        let rules = match permissions.tools.get(tool_id) {
+            Some(rules) => rules,
+            None => return Self::from_default(global_default),
+        };
+
+        for input in inputs {
+            if rules_iter(&rules.always_deny)
+                .iter()
+                .any(|r| rule_matches(r, input))
+            {
+                return ToolPermissionDecision::Deny("matched deny rule".to_string());
+            }
+        }
+
+        for input in inputs {
+            if rules_iter(&rules.always_confirm)
+                .iter()
+                .any(|r| rule_matches(r, input))
+            {
+                return ToolPermissionDecision::Confirm;
+            }
+        }
+
+        let all_allowed = !inputs.is_empty()
+            && inputs.iter().all(|input| {
+                rules_iter(&rules.always_allow)
+                    .iter()
+                    .any(|r| rule_matches(r, input))
+            });
+        if all_allowed {
+            return ToolPermissionDecision::Allow;
+        }
+
+        Self::from_default(resolved_tool_default(rules, global_default))
+    }
+
+    fn from_default(mode: ToolPermissionMode) -> Self {
+        match mode {
+            ToolPermissionMode::Allow => ToolPermissionDecision::Allow,
+            ToolPermissionMode::Deny => {
+                ToolPermissionDecision::Deny("denied by default".to_string())
+            }
+            ToolPermissionMode::Confirm => ToolPermissionDecision::Confirm,
+        }
+    }
+}
+
+fn get_agent_tool_permissions(cx: &App) -> ToolPermissionsContent {
+    SettingsStore::global(cx)
+        .raw_user_settings()
+        .and_then(|s| s.content.agent.as_ref())
+        .and_then(|a| a.tool_permissions.clone())
+        .unwrap_or_default()
+}
 
 use crate::{SettingsWindow, components::SettingsInputField};
 
@@ -163,8 +267,8 @@ pub(crate) fn render_tool_permissions_setup_page(
         .map(|(i, tool)| render_tool_list_item(settings_window, tool, i, window, cx))
         .collect();
 
-    let settings = AgentSettings::get_global(cx);
-    let global_default = settings.tool_permissions.default;
+    let permissions = get_agent_tool_permissions(cx);
+    let global_default = resolved_default(&permissions);
 
     let scroll_step = px(40.);
 
@@ -359,7 +463,7 @@ pub(crate) fn render_tool_config_page(
                         .color(Color::Muted),
                 ),
         )
-        .when(tool.id == TerminalTool::NAME, |this| {
+        .when(tool.id == TERMINAL_TOOL_NAME, |this| {
             this.child(render_hardcoded_security_banner(cx))
         })
         .child(render_verification_section(tool.id, window, cx))
@@ -606,8 +710,8 @@ struct MatchedPattern {
 }
 
 fn find_matched_patterns(tool_id: &str, input: &str, cx: &App) -> Vec<MatchedPattern> {
-    let settings = AgentSettings::get_global(cx);
-    let rules = match settings.tool_permissions.tools.get(tool_id) {
+    let permissions = get_agent_tool_permissions(cx);
+    let rules = match permissions.tools.get(tool_id) {
         Some(rules) => rules,
         None => return Vec::new(),
     };
@@ -618,7 +722,7 @@ fn find_matched_patterns(tool_id: &str, input: &str, cx: &App) -> Vec<MatchedPat
     // matches the real permission engine's behavior.
     // When parsing fails (extract_commands returns None), the real engine
     // ignores always_allow rules, so we track parse success to mirror that.
-    let (inputs_to_check, allow_enabled) = if tool_id == TerminalTool::NAME {
+    let (inputs_to_check, allow_enabled) = if tool_id == TERMINAL_TOOL_NAME {
         match extract_commands(input) {
             Some(cmds) => (cmds, true),
             None => (vec![input.to_string()], false),
@@ -630,8 +734,11 @@ fn find_matched_patterns(tool_id: &str, input: &str, cx: &App) -> Vec<MatchedPat
     let mut has_deny_match = false;
     let mut has_confirm_match = false;
 
-    for rule in &rules.always_deny {
-        if inputs_to_check.iter().any(|cmd| rule.is_match(cmd)) {
+    for rule in rules_iter(&rules.always_deny) {
+        if inputs_to_check
+            .iter()
+            .any(|cmd| rule_matches(rule, cmd))
+        {
             has_deny_match = true;
             matched.push(MatchedPattern {
                 pattern: rule.pattern.clone(),
@@ -641,8 +748,11 @@ fn find_matched_patterns(tool_id: &str, input: &str, cx: &App) -> Vec<MatchedPat
         }
     }
 
-    for rule in &rules.always_confirm {
-        if inputs_to_check.iter().any(|cmd| rule.is_match(cmd)) {
+    for rule in rules_iter(&rules.always_confirm) {
+        if inputs_to_check
+            .iter()
+            .any(|cmd| rule_matches(rule, cmd))
+        {
             has_confirm_match = true;
             matched.push(MatchedPattern {
                 pattern: rule.pattern.clone(),
@@ -656,12 +766,17 @@ fn find_matched_patterns(tool_id: &str, input: &str, cx: &App) -> Vec<MatchedPat
     // pattern for the overall verdict to be Allow. Compute that first,
     // then show individual patterns with correct override status.
     let all_commands_matched_allow = !inputs_to_check.is_empty()
-        && inputs_to_check
-            .iter()
-            .all(|cmd| rules.always_allow.iter().any(|rule| rule.is_match(cmd)));
+        && inputs_to_check.iter().all(|cmd| {
+            rules_iter(&rules.always_allow)
+                .iter()
+                .any(|rule| rule_matches(rule, cmd))
+        });
 
-    for rule in &rules.always_allow {
-        if inputs_to_check.iter().any(|cmd| rule.is_match(cmd)) {
+    for rule in rules_iter(&rules.always_allow) {
+        if inputs_to_check
+            .iter()
+            .any(|cmd| rule_matches(rule, cmd))
+        {
             matched.push(MatchedPattern {
                 pattern: rule.pattern.clone(),
                 rule_type: ToolPermissionMode::Allow,
@@ -719,14 +834,12 @@ fn render_matched_patterns(patterns: &[MatchedPattern], cx: &App) -> AnyElement 
 }
 
 fn evaluate_test_input(tool_id: &str, input: &str, cx: &App) -> ToolPermissionDecision {
-    let settings = AgentSettings::get_global(cx);
+    let permissions = get_agent_tool_permissions(cx);
 
-    // ShellKind is only used for terminal tool's hardcoded security rules;
-    // for other tools, the check returns None immediately.
     ToolPermissionDecision::from_input(
         tool_id,
         &[input.to_string()],
-        &settings.tool_permissions,
+        &permissions,
         ShellKind::system(),
     )
 }
@@ -1180,40 +1293,30 @@ struct ToolRulesView {
 }
 
 fn get_tool_rules(tool_name: &str, cx: &App) -> ToolRulesView {
-    let settings = AgentSettings::get_global(cx);
+    let permissions = get_agent_tool_permissions(cx);
+    let global_default = resolved_default(&permissions);
 
-    let tool_rules = settings.tool_permissions.tools.get(tool_name);
+    let tool_rules = permissions.tools.get(tool_name);
 
     match tool_rules {
         Some(rules) => ToolRulesView {
-            default: rules.default.unwrap_or(settings.tool_permissions.default),
-            always_allow: rules
-                .always_allow
+            default: resolved_tool_default(rules, global_default),
+            always_allow: rules_iter(&rules.always_allow)
                 .iter()
                 .map(|r| r.pattern.clone())
                 .collect(),
-            always_deny: rules
-                .always_deny
+            always_deny: rules_iter(&rules.always_deny)
                 .iter()
                 .map(|r| r.pattern.clone())
                 .collect(),
-            always_confirm: rules
-                .always_confirm
+            always_confirm: rules_iter(&rules.always_confirm)
                 .iter()
                 .map(|r| r.pattern.clone())
                 .collect(),
-            invalid_patterns: rules
-                .invalid_patterns
-                .iter()
-                .map(|p| InvalidPatternView {
-                    pattern: p.pattern.clone(),
-                    rule_type: p.rule_type.clone(),
-                    error: p.error.clone(),
-                })
-                .collect(),
+            invalid_patterns: Vec::new(),
         },
         None => ToolRulesView {
-            default: settings.tool_permissions.default,
+            default: global_default,
             always_allow: Vec::new(),
             always_deny: Vec::new(),
             always_confirm: Vec::new(),
@@ -1260,12 +1363,12 @@ fn update_pattern(
     new_pattern: String,
     cx: &mut App,
 ) -> bool {
-    let settings = AgentSettings::get_global(cx);
-    if let Some(tool_rules) = settings.tool_permissions.tools.get(tool_name) {
+    let permissions = get_agent_tool_permissions(cx);
+    if let Some(tool_rules) = permissions.tools.get(tool_name) {
         let patterns = match rule_type {
-            ToolPermissionMode::Allow => &tool_rules.always_allow,
-            ToolPermissionMode::Deny => &tool_rules.always_deny,
-            ToolPermissionMode::Confirm => &tool_rules.always_confirm,
+            ToolPermissionMode::Allow => rules_iter(&tool_rules.always_allow),
+            ToolPermissionMode::Deny => rules_iter(&tool_rules.always_deny),
+            ToolPermissionMode::Confirm => rules_iter(&tool_rules.always_confirm),
         };
         if patterns.iter().any(|r| r.pattern == new_pattern) {
             return false;
@@ -1384,62 +1487,3 @@ tool_config_page_fn!(
     "restore_file_from_disk"
 );
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_all_tools_are_in_tool_info_or_excluded() {
-        // Tools that intentionally don't appear in the permissions UI.
-        // If you add a new tool and this test fails, either:
-        //   1. Add a ToolInfo entry to TOOLS (if the tool has permission checks), or
-        //   2. Add it to this list with a comment explaining why it's excluded.
-        const EXCLUDED_TOOLS: &[&str] = &[
-            // Read-only / low-risk tools that don't call decide_permission_from_settings
-            "diagnostics",
-            "find_path",
-            "grep",
-            "list_directory",
-            "now",
-            "open",
-            "read_file",
-            "thinking",
-            // streaming_edit_file uses "edit_file" for permission lookups,
-            // so its rules are configured under the edit_file entry.
-            "streaming_edit_file",
-            // Subagent permission checks happen at the level of individual
-            // tool calls within the subagent, not at the spawning level.
-            "spawn_agent",
-        ];
-
-        let tool_info_ids: Vec<&str> = TOOLS.iter().map(|t| t.id).collect();
-
-        for tool_name in agent::ALL_TOOL_NAMES {
-            if EXCLUDED_TOOLS.contains(tool_name) {
-                assert!(
-                    !tool_info_ids.contains(tool_name),
-                    "Tool '{}' is in both EXCLUDED_TOOLS and TOOLS — pick one.",
-                    tool_name,
-                );
-                continue;
-            }
-            assert!(
-                tool_info_ids.contains(tool_name),
-                "Tool '{}' is in ALL_TOOL_NAMES but has no entry in TOOLS and \
-                 is not in EXCLUDED_TOOLS. Either add a ToolInfo entry (if the \
-                 tool has permission checks) or add it to EXCLUDED_TOOLS with \
-                 a comment explaining why.",
-                tool_name,
-            );
-        }
-
-        for tool_id in &tool_info_ids {
-            assert!(
-                agent::ALL_TOOL_NAMES.contains(tool_id),
-                "TOOLS contains '{}' but it is not in ALL_TOOL_NAMES. \
-                 Is this a valid built-in tool?",
-                tool_id,
-            );
-        }
-    }
-}
