@@ -1,4 +1,3 @@
-use remote::Interactive;
 use std::{
     any::Any,
     path::{Path, PathBuf},
@@ -12,7 +11,6 @@ use fs::Fs;
 use gpui::{AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 use http_client::{HttpClient, github::AssetKind};
 use node_runtime::NodeRuntime;
-use remote::RemoteClient;
 use rpc::{
     AnyProtoClient, TypedEnvelope,
     proto::{self, ExternalExtensionAgent},
@@ -146,10 +144,6 @@ enum AgentServerStoreState {
         )>,
         _subscriptions: Vec<Subscription>,
     },
-    Remote {
-        project_id: u64,
-        upstream_client: Entity<RemoteClient>,
-    },
     Collab,
 }
 
@@ -227,70 +221,6 @@ impl AgentServerStore {
                     }
                 }
                 self.reregister_agents(cx);
-            }
-            AgentServerStoreState::Remote {
-                project_id,
-                upstream_client,
-            } => {
-                let mut agents = vec![];
-                for (ext_id, manifest) in manifests {
-                    for (agent_name, agent_entry) in &manifest.agent_servers {
-                        let display_name = SharedString::from(agent_entry.name.clone());
-                        let icon_path = agent_entry.icon.as_ref().and_then(|icon| {
-                            resolve_extension_icon_path(&extensions_dir, ext_id, icon)
-                        });
-                        let icon_shared = icon_path
-                            .as_ref()
-                            .map(|path| SharedString::from(path.clone()));
-                        let icon = icon_path;
-                        let agent_server_name = AgentId(agent_name.clone().into());
-                        self.external_agents
-                            .entry(agent_server_name.clone())
-                            .and_modify(|entry| {
-                                entry.icon = icon_shared.clone();
-                                entry.display_name = Some(display_name.clone());
-                                entry.source = ExternalAgentSource::Extension;
-                            })
-                            .or_insert_with(|| {
-                                ExternalAgentEntry::new(
-                                    Box::new(RemoteExternalAgentServer {
-                                        project_id: *project_id,
-                                        upstream_client: upstream_client.clone(),
-                                        name: agent_server_name.clone(),
-                                        new_version_available_tx: None,
-                                    })
-                                        as Box<dyn ExternalAgentServer>,
-                                    ExternalAgentSource::Extension,
-                                    icon_shared.clone(),
-                                    Some(display_name.clone()),
-                                )
-                            });
-
-                        agents.push(ExternalExtensionAgent {
-                            name: agent_name.to_string(),
-                            icon_path: icon,
-                            extension_id: ext_id.to_string(),
-                            targets: agent_entry
-                                .targets
-                                .iter()
-                                .map(|(k, v)| (k.clone(), v.to_proto()))
-                                .collect(),
-                            env: agent_entry
-                                .env
-                                .iter()
-                                .map(|(k, v)| (k.clone(), v.clone()))
-                                .collect(),
-                        });
-                    }
-                }
-                upstream_client
-                    .read(cx)
-                    .proto_client()
-                    .send(proto::ExternalExtensionAgentsUpdated {
-                        project_id: *project_id,
-                        agents,
-                    })
-                    .log_err();
             }
             AgentServerStoreState::Collab => {
                 // Do nothing
@@ -612,16 +542,6 @@ impl AgentServerStore {
         this
     }
 
-    pub(crate) fn remote(project_id: u64, upstream_client: Entity<RemoteClient>) -> Self {
-        Self {
-            state: AgentServerStoreState::Remote {
-                project_id,
-                upstream_client,
-            },
-            external_agents: HashMap::default(),
-        }
-    }
-
     pub fn collab() -> Self {
         Self {
             state: AgentServerStoreState::Collab,
@@ -651,11 +571,6 @@ impl AgentServerStore {
                     anyhow::Ok(())
                 })
                 .detach();
-            }
-            AgentServerStoreState::Remote { .. } => {
-                debug_panic!(
-                    "external agents over collab not implemented, remote project should not be shared"
-                );
             }
             AgentServerStoreState::Collab => {
                 debug_panic!("external agents over collab not implemented, should not be shared");
@@ -758,77 +673,11 @@ impl AgentServerStore {
     }
 
     async fn handle_external_agents_updated(
-        this: Entity<Self>,
-        envelope: TypedEnvelope<proto::ExternalAgentsUpdated>,
-        mut cx: AsyncApp,
+        _this: Entity<Self>,
+        _envelope: TypedEnvelope<proto::ExternalAgentsUpdated>,
+        _cx: AsyncApp,
     ) -> Result<()> {
-        this.update(&mut cx, |this, cx| {
-            let AgentServerStoreState::Remote {
-                project_id,
-                upstream_client,
-            } = &this.state
-            else {
-                debug_panic!(
-                    "handle_external_agents_updated should not be called for a non-remote project"
-                );
-                bail!("unexpected ExternalAgentsUpdated message")
-            };
-
-            let mut previous_entries = std::mem::take(&mut this.external_agents);
-            let mut new_version_available_txs = HashMap::default();
-            let mut metadata = HashMap::default();
-
-            for (name, mut entry) in previous_entries.drain() {
-                if let Some(agent) = entry.server.downcast_mut::<RemoteExternalAgentServer>() {
-                    new_version_available_txs
-                        .insert(name.clone(), agent.new_version_available_tx.take());
-                }
-
-                metadata.insert(name, (entry.icon, entry.display_name, entry.source));
-            }
-
-            this.external_agents = envelope
-                .payload
-                .names
-                .into_iter()
-                .map(|name| {
-                    let agent_id = AgentId(name.into());
-                    let (icon, display_name, source) = metadata
-                        .remove(&agent_id)
-                        .or_else(|| {
-                            AgentRegistryStore::try_global(cx)
-                                .and_then(|store| store.read(cx).agent(&agent_id))
-                                .map(|s| {
-                                    (
-                                        s.icon_path().cloned(),
-                                        Some(s.name().clone()),
-                                        ExternalAgentSource::Registry,
-                                    )
-                                })
-                        })
-                        .unwrap_or((None, None, ExternalAgentSource::default()));
-                    let agent = RemoteExternalAgentServer {
-                        project_id: *project_id,
-                        upstream_client: upstream_client.clone(),
-                        name: agent_id.clone(),
-                        new_version_available_tx: new_version_available_txs
-                            .remove(&agent_id)
-                            .flatten(),
-                    };
-                    (
-                        agent_id,
-                        ExternalAgentEntry::new(
-                            Box::new(agent) as Box<dyn ExternalAgentServer>,
-                            source,
-                            icon,
-                            display_name,
-                        ),
-                    )
-                })
-                .collect();
-            cx.emit(AgentServersUpdated);
-            Ok(())
-        })
+        bail!("Remote agent server support has been removed")
     }
 
     async fn handle_external_extension_agents_updated(
@@ -875,20 +724,10 @@ impl AgentServerStore {
     }
 
     async fn handle_new_version_available(
-        this: Entity<Self>,
-        envelope: TypedEnvelope<proto::NewExternalAgentVersionAvailable>,
-        mut cx: AsyncApp,
+        _this: Entity<Self>,
+        _envelope: TypedEnvelope<proto::NewExternalAgentVersionAvailable>,
+        _cx: AsyncApp,
     ) -> Result<()> {
-        this.update(&mut cx, |this, _| {
-            if let Some(agent) = this.external_agents.get_mut(&*envelope.payload.name)
-                && let Some(agent) = agent.server.downcast_mut::<RemoteExternalAgentServer>()
-                && let Some(new_version_available_tx) = &mut agent.new_version_available_tx
-            {
-                new_version_available_tx
-                    .send(Some(envelope.payload.version))
-                    .ok();
-            }
-        });
         Ok(())
     }
 
@@ -900,61 +739,6 @@ impl AgentServerStore {
                 .downcast_ref::<LocalExtensionArchiveAgent>()
                 .map(|ext_agent| ext_agent.extension_id.clone())
         })
-    }
-}
-
-struct RemoteExternalAgentServer {
-    project_id: u64,
-    upstream_client: Entity<RemoteClient>,
-    name: AgentId,
-    new_version_available_tx: Option<watch::Sender<Option<String>>>,
-}
-
-impl ExternalAgentServer for RemoteExternalAgentServer {
-    fn get_command(
-        &mut self,
-        extra_env: HashMap<String, String>,
-        new_version_available_tx: Option<watch::Sender<Option<String>>>,
-        cx: &mut AsyncApp,
-    ) -> Task<Result<AgentServerCommand>> {
-        let project_id = self.project_id;
-        let name = self.name.to_string();
-        let upstream_client = self.upstream_client.downgrade();
-        self.new_version_available_tx = new_version_available_tx;
-        cx.spawn(async move |cx| {
-            let mut response = upstream_client
-                .update(cx, |upstream_client, _| {
-                    upstream_client
-                        .proto_client()
-                        .request(proto::GetAgentServerCommand {
-                            project_id,
-                            name,
-                            root_dir: None,
-                        })
-                })?
-                .await?;
-            let root_dir = response.root_dir;
-            response.env.extend(extra_env);
-            let command = upstream_client.update(cx, |client, _| {
-                client.build_command_with_options(
-                    Some(response.path),
-                    &response.args,
-                    &response.env.into_iter().collect(),
-                    Some(root_dir.clone()),
-                    None,
-                    Interactive::No,
-                )
-            })??;
-            Ok(AgentServerCommand {
-                path: command.program.into(),
-                args: command.args,
-                env: Some(command.env),
-            })
-        })
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 

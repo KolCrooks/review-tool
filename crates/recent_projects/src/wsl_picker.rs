@@ -2,15 +2,12 @@ use std::{path::PathBuf, sync::Arc};
 
 use gpui::{AppContext, DismissEvent, Entity, EventEmitter, Focusable, Subscription, Task};
 use picker::Picker;
-use remote::{RemoteConnectionOptions, WslConnectionOptions};
 use ui::{
     App, Context, HighlightedLabel, Icon, IconName, InteractiveElement, ListItem, ParentElement,
     Render, Styled, StyledExt, Toggleable, Window, div, h_flex, rems, v_flex,
 };
 use util::ResultExt as _;
-use workspace::{ModalView, MultiWorkspace};
-
-use crate::open_remote_project;
+use workspace::ModalView;
 
 #[derive(Clone, Debug)]
 pub struct WslDistroSelected {
@@ -206,8 +203,9 @@ impl WslOpenModal {
         let selected = cx.subscribe_in(
             &picker,
             window,
-            |this, _, event: &WslDistroSelected, window, cx| {
-                this.confirm(&event.distro, event.secondary, window, cx);
+            |this, _, event: &WslDistroSelected, _window, cx| {
+                // WSL support removed - just dismiss
+                cx.emit(DismissEvent);
             },
         );
 
@@ -225,45 +223,6 @@ impl WslOpenModal {
             picker,
             _subscriptions: [selected, dismissed],
         }
-    }
-
-    fn confirm(
-        &mut self,
-        distro: &str,
-        secondary: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let app_state = workspace::AppState::global(cx);
-        let Some(app_state) = app_state.upgrade() else {
-            return;
-        };
-
-        let connection_options = RemoteConnectionOptions::Wsl(WslConnectionOptions {
-            distro_name: distro.to_string(),
-            user: None,
-        });
-
-        let replace_current_window = match self.create_new_window {
-            true => secondary,
-            false => !secondary,
-        };
-        let replace_window = match replace_current_window {
-            true => window.window_handle().downcast::<MultiWorkspace>(),
-            false => None,
-        };
-
-        let paths = self.paths.clone();
-        let open_options = workspace::OpenOptions {
-            replace_window,
-            ..Default::default()
-        };
-
-        cx.emit(DismissEvent);
-        cx.spawn_in(window, async move |_, cx| {
-            open_remote_project(connection_options, paths, app_state, open_options, cx).await
-        })
-        .detach();
     }
 
     fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {

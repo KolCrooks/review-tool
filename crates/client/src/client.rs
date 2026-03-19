@@ -13,9 +13,6 @@ use async_tungstenite::tungstenite::{
     http::{HeaderValue, Request, StatusCode},
 };
 use clock::SystemClock;
-use cloud_api_client::CloudApiClient;
-use cloud_api_client::websocket_protocol::MessageToClient;
-use credentials_provider::CredentialsProvider;
 use feature_flags::FeatureFlagAppExt as _;
 use futures::{
     AsyncReadExt, FutureExt, SinkExt, Stream, StreamExt, TryFutureExt as _, TryStreamExt,
@@ -54,6 +51,13 @@ use util::{ConnectionResult, ResultExt};
 pub use rpc::*;
 pub use telemetry_events::Event;
 pub use user::*;
+
+#[derive(Debug, Clone)]
+pub enum MessageToClient {
+    UserUpdated,
+}
+
+pub type MessageToClientHandler = Box<dyn Fn(&MessageToClient, &mut App) + Send + Sync + 'static>;
 
 static ZED_SERVER_URL: LazyLock<Option<String>> =
     LazyLock::new(|| std::env::var("ZED_SERVER_URL").ok());
@@ -182,8 +186,6 @@ pub fn init(client: &Arc<Client>, cx: &mut App) {
     });
 }
 
-pub type MessageToClientHandler = Box<dyn Fn(&MessageToClient, &mut App) + Send + Sync + 'static>;
-
 struct GlobalClient(Arc<Client>);
 
 impl Global for GlobalClient {}
@@ -192,7 +194,6 @@ pub struct Client {
     id: AtomicU64,
     peer: Arc<Peer>,
     http: Arc<HttpClientWithUrl>,
-    cloud_client: Arc<CloudApiClient>,
     telemetry: Arc<Telemetry>,
     credentials_provider: ClientCredentialsProvider,
     state: RwLock<ClientState>,
@@ -332,15 +333,11 @@ impl Credentials {
     }
 }
 
-pub struct ClientCredentialsProvider {
-    provider: Arc<dyn CredentialsProvider>,
-}
+pub struct ClientCredentialsProvider;
 
 impl ClientCredentialsProvider {
-    pub fn new(cx: &App) -> Self {
-        Self {
-            provider: <dyn CredentialsProvider>::global(cx),
-        }
+    pub fn new(_cx: &App) -> Self {
+        Self
     }
 
     fn server_url(&self, cx: &AsyncApp) -> Result<String> {
@@ -358,12 +355,8 @@ impl ClientCredentialsProvider {
             }
 
             let server_url = self.server_url(cx).ok()?;
-            let (user_id, access_token) = self
-                .provider
-                .read_credentials(&server_url, cx)
-                .await
-                .log_err()
-                .flatten()?;
+            let task = cx.update(|cx| cx.read_credentials(&server_url));
+            let (user_id, access_token) = task.await.log_err().flatten()?;
 
             Some(Credentials {
                 user_id: user_id.parse().ok()?,
@@ -382,14 +375,10 @@ impl ClientCredentialsProvider {
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
         async move {
             let server_url = self.server_url(cx)?;
-            self.provider
-                .write_credentials(
-                    &server_url,
-                    &user_id.to_string(),
-                    access_token.as_bytes(),
-                    cx,
-                )
-                .await
+            let task = cx.update(|cx| {
+                cx.write_credentials(&server_url, &user_id.to_string(), access_token.as_bytes())
+            });
+            task.await
         }
         .boxed_local()
     }
@@ -401,7 +390,8 @@ impl ClientCredentialsProvider {
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
         async move {
             let server_url = self.server_url(cx)?;
-            self.provider.delete_credentials(&server_url, cx).await
+            let task = cx.update(|cx| cx.delete_credentials(&server_url));
+            task.await
         }
         .boxed_local()
     }
@@ -533,7 +523,6 @@ impl Client {
             id: AtomicU64::new(0),
             peer: Peer::new(0),
             telemetry: Telemetry::new(clock, http.clone(), cx),
-            cloud_client: Arc::new(CloudApiClient::new(http.clone())),
             http,
             credentials_provider: ClientCredentialsProvider::new(cx),
             state: Default::default(),
@@ -568,8 +557,33 @@ impl Client {
         self.http.clone()
     }
 
-    pub fn cloud_client(&self) -> Arc<CloudApiClient> {
-        self.cloud_client.clone()
+    pub async fn get_authenticated_user(&self) -> Result<GetAuthenticatedUserResponse> {
+        let url = self.http.build_url("/client/users/me");
+        let credentials = self
+            .state
+            .read()
+            .credentials
+            .clone()
+            .context("not authenticated")?;
+        let request = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(&url)
+            .header(
+                http::header::AUTHORIZATION,
+                credentials.authorization_header(),
+            )
+            .body(http_client::AsyncBody::default())?;
+        let mut response = self.http.send(request).await?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "get_authenticated_user failed with status {}",
+                response.status()
+            );
+        }
+        let mut body = Vec::new();
+        response.body_mut().read_to_end(&mut body).await?;
+        let result = serde_json::from_slice(&body)?;
+        Ok(result)
     }
 
     pub fn set_id(&self, id: u64) -> &Self {
@@ -898,8 +912,6 @@ impl Client {
 
         let credentials = credentials.unwrap();
         self.set_id(credentials.user_id);
-        self.cloud_client
-            .set_credentials(credentials.user_id as u32, credentials.access_token.clone());
         self.state.write().credentials = Some(credentials.clone());
         self.set_status(
             if is_reauthenticating {
@@ -918,12 +930,24 @@ impl Client {
         credentials: &Credentials,
         cx: &AsyncApp,
     ) -> Result<bool> {
-        match self
-            .cloud_client
-            .validate_credentials(credentials.user_id as u32, &credentials.access_token)
-            .await
-        {
-            Ok(valid) => Ok(valid),
+        let url = self.http.build_url("/client/users/me");
+        let request = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(&url)
+            .header(
+                http::header::AUTHORIZATION,
+                credentials.authorization_header(),
+            )
+            .body(http_client::AsyncBody::default());
+        let request = match request {
+            Ok(request) => request,
+            Err(err) => {
+                self.set_status(Status::AuthenticationError, cx);
+                return Err(anyhow!("failed to validate credentials: {}", err));
+            }
+        };
+        match self.http.send(request).await {
+            Ok(response) => Ok(response.status().is_success()),
             Err(err) => {
                 self.set_status(Status::AuthenticationError, cx);
                 Err(anyhow!("failed to validate credentials: {}", err))
@@ -932,28 +956,7 @@ impl Client {
     }
 
     /// Establishes a WebSocket connection with Cloud for receiving updates from the server.
-    async fn connect_to_cloud(self: &Arc<Self>, cx: &AsyncApp) -> Result<()> {
-        let connect_task = cx.update({
-            let cloud_client = self.cloud_client.clone();
-            move |cx| cloud_client.connect(cx)
-        })?;
-        let connection = connect_task.await?;
-
-        let (mut messages, task) = cx.update(|cx| connection.spawn(cx));
-        task.detach();
-
-        cx.spawn({
-            let this = self.clone();
-            async move |cx| {
-                while let Some(message) = messages.next().await {
-                    if let Some(message) = message.log_err() {
-                        this.handle_message_to_client(message, cx);
-                    }
-                }
-            }
-        })
-        .detach();
-
+    async fn connect_to_cloud(self: &Arc<Self>, _cx: &AsyncApp) -> Result<()> {
         Ok(())
     }
 
@@ -1515,7 +1518,6 @@ impl Client {
 
     pub async fn sign_out(self: &Arc<Self>, cx: &AsyncApp) {
         self.state.write().credentials = None;
-        self.cloud_client.clear_credentials();
         self.disconnect(cx);
 
         if self.has_credentials(cx).await {
@@ -1682,6 +1684,7 @@ impl Client {
             .push(Box::new(handler));
     }
 
+    #[allow(dead_code)]
     fn handle_message_to_client(self: &Arc<Client>, message: MessageToClient, cx: &AsyncApp) {
         cx.update(|cx| {
             for handler in self.message_to_client_handlers.lock().iter() {

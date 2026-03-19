@@ -4,8 +4,6 @@ use super::{
     locators,
     session::{self, Session, SessionStateEvent},
 };
-use remote::Interactive;
-
 use crate::{
     InlayHint, InlayHintLabel, ProjectEnvironment, ResolveState,
     debugger::session::SessionQuirks,
@@ -18,7 +16,7 @@ use collections::HashMap;
 use dap::{
     Capabilities, DapRegistry, DebugRequest, EvaluateArgumentsContext, StackFrameId,
     adapters::{
-        DapDelegate, DebugAdapterBinary, DebugAdapterName, DebugTaskDefinition, TcpArguments,
+        DapDelegate, DebugAdapterBinary, DebugAdapterName, DebugTaskDefinition,
     },
     client::SessionId,
     inline_value::VariableLookupKind,
@@ -36,7 +34,6 @@ use language::{Buffer, LanguageToolchainStore};
 use node_runtime::NodeRuntime;
 use settings::InlayHintKind;
 
-use remote::RemoteClient;
 use rpc::{
     AnyProtoClient, TypedEnvelope,
     proto::{self},
@@ -47,7 +44,6 @@ use std::{
     borrow::Borrow,
     collections::BTreeMap,
     ffi::OsStr,
-    net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{Arc, Once},
 };
@@ -84,7 +80,6 @@ pub struct LocalDapStore {
 }
 
 pub struct RemoteDapStore {
-    remote_client: Entity<RemoteClient>,
     upstream_client: AnyProtoClient,
     upstream_project_id: u64,
     node_runtime: NodeRuntime,
@@ -156,7 +151,7 @@ impl DapStore {
 
     pub fn new_remote(
         project_id: u64,
-        remote_client: Entity<RemoteClient>,
+        upstream_client: AnyProtoClient,
         breakpoint_store: Entity<BreakpointStore>,
         worktree_store: Entity<WorktreeStore>,
         node_runtime: NodeRuntime,
@@ -165,8 +160,7 @@ impl DapStore {
         cx: &mut Context<Self>,
     ) -> Self {
         let mode = DapStoreMode::Remote(RemoteDapStore {
-            upstream_client: remote_client.read(cx).proto_client(),
-            remote_client,
+            upstream_client,
             upstream_project_id: project_id,
             node_runtime,
             http_client,
@@ -314,53 +308,10 @@ impl DapStore {
                         worktree_id: worktree.read(cx).id().to_proto(),
                         definition: Some(definition.to_proto()),
                     });
-                let remote = remote.remote_client.clone();
 
-                cx.spawn(async move |_, cx| {
+                cx.spawn(async move |_, _cx| {
                     let response = request.await?;
-                    let binary = DebugAdapterBinary::from_proto(response)?;
-
-                    let port_forwarding;
-                    let connection;
-                    if let Some(c) = binary.connection {
-                        let host = Ipv4Addr::LOCALHOST;
-                        let port;
-                        if remote.read_with(cx, |remote, _cx| remote.shares_network_interface()) {
-                            port = c.port;
-                            port_forwarding = None;
-                        } else {
-                            port = dap::transport::TcpTransport::unused_port(host).await?;
-                            port_forwarding = Some((port, c.host.to_string(), c.port));
-                        }
-                        connection = Some(TcpArguments {
-                            port,
-                            host,
-                            timeout: c.timeout,
-                        })
-                    } else {
-                        port_forwarding = None;
-                        connection = None;
-                    }
-
-                    let command = remote.read_with(cx, |remote, _cx| {
-                        remote.build_command_with_options(
-                            binary.command,
-                            &binary.arguments,
-                            &binary.envs,
-                            binary.cwd.map(|path| path.display().to_string()),
-                            port_forwarding,
-                            Interactive::No,
-                        )
-                    })?;
-
-                    Ok(DebugAdapterBinary {
-                        command: Some(command.program),
-                        arguments: command.args,
-                        envs: command.env,
-                        cwd: None,
-                        connection,
-                        request_args: binary.request_args,
-                    })
+                    DebugAdapterBinary::from_proto(response)
                 })
             }
             DapStoreMode::Collab => {
@@ -464,14 +415,13 @@ impl DapStore {
             });
         }
 
-        let (remote_client, node_runtime, http_client) = match &self.mode {
-            DapStoreMode::Local(_) => (None, None, None),
+        let (node_runtime, http_client) = match &self.mode {
+            DapStoreMode::Local(_) => (None, None),
             DapStoreMode::Remote(remote_dap_store) => (
-                Some(remote_dap_store.remote_client.clone()),
                 Some(remote_dap_store.node_runtime.clone()),
                 Some(remote_dap_store.http_client.clone()),
             ),
-            DapStoreMode::Collab => (None, None, None),
+            DapStoreMode::Collab => (None, None),
         };
         let session = Session::new(
             self.breakpoint_store.clone(),
@@ -481,7 +431,6 @@ impl DapStore {
             adapter,
             task_context,
             quirks,
-            remote_client,
             node_runtime,
             http_client,
             cx,

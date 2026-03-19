@@ -1,13 +1,6 @@
-use super::{Client, Status, TypedEnvelope, proto};
+use super::{Client, MessageToClient, Status, TypedEnvelope, proto};
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
-use cloud_api_client::websocket_protocol::MessageToClient;
-use cloud_api_client::{
-    GetAuthenticatedUserResponse, KnownOrUnknown, Organization, OrganizationId, Plan, PlanInfo,
-};
-use cloud_llm_client::{
-    EDIT_PREDICTIONS_USAGE_AMOUNT_HEADER_NAME, EDIT_PREDICTIONS_USAGE_LIMIT_HEADER_NAME, UsageLimit,
-};
 use collections::{HashMap, HashSet, hash_map::Entry};
 use derive_more::Deref;
 use feature_flags::FeatureFlagAppExt;
@@ -18,12 +11,182 @@ use gpui::{
 use http_client::http::{HeaderMap, HeaderValue};
 use postage::{sink::Sink, watch};
 use rpc::proto::{RequestMessage, UsersResponse};
+use serde::{Deserialize, Serialize};
 use std::{
-    str::FromStr as _,
+    collections::BTreeMap,
+    fmt,
+    str::FromStr,
     sync::{Arc, Weak},
 };
 use text::ReplicaId;
 use util::{ResultExt, TryFutureExt as _};
+
+pub const EDIT_PREDICTIONS_USAGE_LIMIT_HEADER_NAME: &str = "x-zed-edit-predictions-usage-limit";
+pub const EDIT_PREDICTIONS_USAGE_AMOUNT_HEADER_NAME: &str = "x-zed-edit-predictions-usage-amount";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Plan {
+    ZedFree,
+    ZedProTrial,
+    ZedPro,
+    ZedBusiness,
+    ZedStudent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageLimit {
+    Limited(i32),
+    Unlimited,
+}
+
+impl Serialize for UsageLimit {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            UsageLimit::Limited(limit) => serializer.serialize_i32(*limit),
+            UsageLimit::Unlimited => serializer.serialize_str("unlimited"),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for UsageLimit {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de;
+
+        struct UsageLimitVisitor;
+
+        impl<'de> de::Visitor<'de> for UsageLimitVisitor {
+            type Value = UsageLimit;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("an integer or the string \"unlimited\"")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<UsageLimit, E> {
+                if value == "unlimited" {
+                    Ok(UsageLimit::Unlimited)
+                } else {
+                    value
+                        .parse::<i32>()
+                        .map(UsageLimit::Limited)
+                        .map_err(de::Error::custom)
+                }
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> std::result::Result<UsageLimit, E> {
+                Ok(UsageLimit::Limited(value as i32))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<UsageLimit, E> {
+                Ok(UsageLimit::Limited(value as i32))
+            }
+        }
+
+        deserializer.deserialize_any(UsageLimitVisitor)
+    }
+}
+
+impl FromStr for UsageLimit {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if s == "unlimited" {
+            Ok(UsageLimit::Unlimited)
+        } else {
+            let value = s.parse::<i32>()?;
+            Ok(UsageLimit::Limited(value))
+        }
+    }
+}
+
+impl fmt::Display for UsageLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UsageLimit::Limited(limit) => write!(f, "{}", limit),
+            UsageLimit::Unlimited => write!(f, "unlimited"),
+        }
+    }
+}
+
+pub type OrganizationId = i32;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Organization {
+    pub id: OrganizationId,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum KnownOrUnknown<T> {
+    Known(T),
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionPeriod {
+    pub started_at: DateTimeWrapper,
+    pub ended_at: DateTimeWrapper,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DateTimeWrapper(pub DateTime<Utc>);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageData {
+    pub used: u64,
+    pub limit: UsageLimit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurrentUsage {
+    pub edit_predictions: UsageData,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanInfo {
+    pub plan: KnownOrUnknown<Plan>,
+    pub subscription_period: Option<SubscriptionPeriod>,
+    pub usage: CurrentUsage,
+    pub trial_started_at: Option<DateTimeWrapper>,
+    pub is_account_too_young: bool,
+    pub has_overdue_invoices: bool,
+}
+
+impl PlanInfo {
+    pub fn plan(&self) -> Plan {
+        match &self.plan {
+            KnownOrUnknown::Known(plan) => *plan,
+            KnownOrUnknown::Unknown(_) => Plan::ZedFree,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthenticatedUser {
+    pub id: i32,
+    pub metrics_id: String,
+    pub avatar_url: String,
+    pub github_login: String,
+    pub name: Option<String>,
+    pub is_staff: bool,
+    pub accepted_tos_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetAuthenticatedUserResponse {
+    pub user: AuthenticatedUser,
+    pub feature_flags: Vec<String>,
+    pub organizations: Vec<Organization>,
+    pub default_organization_id: Option<OrganizationId>,
+    pub plans_by_organization: BTreeMap<OrganizationId, KnownOrUnknown<Plan>>,
+    pub plan: PlanInfo,
+}
 
 pub type UserId = u64;
 
@@ -224,7 +387,6 @@ impl UserStore {
                         | Status::Connected { .. } => {
                             if let Some(user_id) = client.user_id() {
                                 let response = client
-                                    .cloud_client()
                                     .get_authenticated_user()
                                     .await
                                     .log_err();
@@ -723,8 +885,6 @@ impl UserStore {
     pub fn plan(&self) -> Option<Plan> {
         #[cfg(debug_assertions)]
         if let Ok(plan) = std::env::var("ZED_SIMULATE_PLAN").as_ref() {
-            use cloud_api_client::Plan;
-
             return match plan.as_str() {
                 "free" => Some(Plan::ZedFree),
                 "trial" => Some(Plan::ZedProTrial),
@@ -747,7 +907,7 @@ impl UserStore {
     pub fn subscription_period(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
         self.plan_info
             .as_ref()
-            .and_then(|plan| plan.subscription_period)
+            .and_then(|plan| plan.subscription_period.clone())
             .map(|subscription_period| {
                 (
                     subscription_period.started_at.0,
@@ -759,7 +919,7 @@ impl UserStore {
     pub fn trial_started_at(&self) -> Option<DateTime<Utc>> {
         self.plan_info
             .as_ref()
-            .and_then(|plan| plan.trial_started_at)
+            .and_then(|plan| plan.trial_started_at.clone())
             .map(|trial_started_at| trial_started_at.0)
     }
 
@@ -853,15 +1013,13 @@ impl UserStore {
         cx.spawn(async move |cx| {
             match message {
                 MessageToClient::UserUpdated => {
-                    let cloud_client = cx
+                    let client = cx
                         .update(|cx| {
-                            this.read_with(cx, |this, _cx| {
-                                this.client.upgrade().map(|client| client.cloud_client())
-                            })
+                            this.read_with(cx, |this, _cx| this.client.upgrade())
                         })?
-                        .ok_or(anyhow::anyhow!("Failed to get Cloud client"))?;
+                        .ok_or(anyhow::anyhow!("Failed to get client"))?;
 
-                    let response = cloud_client.get_authenticated_user().await?;
+                    let response = client.get_authenticated_user().await?;
                     cx.update(|cx| {
                         this.update(cx, |this, cx| {
                             this.update_authenticated_user(response, cx);

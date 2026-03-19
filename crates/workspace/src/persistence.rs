@@ -26,7 +26,7 @@ use project::{
 };
 
 use language::{LanguageName, Toolchain, ToolchainScope};
-use remote::{
+use model::{
     DockerConnectionOptions, RemoteConnectionOptions, SshConnectionOptions, WslConnectionOptions,
 };
 use serde::{Deserialize, Serialize};
@@ -2478,7 +2478,7 @@ mod tests {
     };
     use gpui;
     use pretty_assertions::assert_eq;
-    use remote::SshConnectionOptions;
+    use crate::persistence::model::SshConnectionOptions;
     use serde_json::json;
     use std::{thread, time::Duration};
 

@@ -1,22 +1,9 @@
-use gpui::{ClickEvent, DismissEvent, EventEmitter, FocusHandle, Focusable, Render, WeakEntity};
-use project::project_settings::ProjectSettings;
-use remote::RemoteConnectionOptions;
-use settings::Settings;
+use gpui::{DismissEvent, EventEmitter, FocusHandle, Focusable, Render, WeakEntity};
 use ui::{ElevationIndex, Modal, ModalFooter, ModalHeader, Section, prelude::*};
-use workspace::{
-    ModalView, MultiWorkspace, OpenOptions, Workspace, notifications::DetachAndPromptErr,
-};
-
-use crate::open_remote_project;
-
-enum Host {
-    CollabGuestProject,
-    RemoteServerProject(RemoteConnectionOptions, bool),
-}
+use workspace::{ModalView, Workspace};
 
 pub struct DisconnectedOverlay {
-    workspace: WeakEntity<Workspace>,
-    host: Host,
+    _workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     finished: bool,
 }
@@ -52,7 +39,7 @@ impl DisconnectedOverlay {
         cx.subscribe_in(
             workspace.project(),
             window,
-            |workspace, project, event, window, cx| {
+            |workspace, _project, event, window, cx| {
                 if !matches!(
                     event,
                     project::Event::DisconnectedFromHost
@@ -62,78 +49,14 @@ impl DisconnectedOverlay {
                 }
                 let handle = cx.entity().downgrade();
 
-                let remote_connection_options = project.read(cx).remote_connection_options(cx);
-                let host = if let Some(remote_connection_options) = remote_connection_options {
-                    Host::RemoteServerProject(
-                        remote_connection_options,
-                        matches!(
-                            event,
-                            project::Event::DisconnectedFromRemote {
-                                server_not_running: true
-                            }
-                        ),
-                    )
-                } else {
-                    Host::CollabGuestProject
-                };
-
                 workspace.toggle_modal(window, cx, |_, cx| DisconnectedOverlay {
                     finished: false,
-                    workspace: handle,
-                    host,
+                    _workspace: handle,
                     focus_handle: cx.focus_handle(),
                 });
             },
         )
         .detach();
-    }
-
-    fn handle_reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.finished = true;
-        cx.emit(DismissEvent);
-
-        if let Host::RemoteServerProject(remote_connection_options, _) = &self.host {
-            self.reconnect_to_remote_project(remote_connection_options.clone(), window, cx);
-        }
-    }
-
-    fn reconnect_to_remote_project(
-        &self,
-        connection_options: RemoteConnectionOptions,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(workspace) = self.workspace.upgrade() else {
-            return;
-        };
-
-        let Some(window_handle) = window.window_handle().downcast::<MultiWorkspace>() else {
-            return;
-        };
-
-        let app_state = workspace.read(cx).app_state().clone();
-        let paths = workspace
-            .read(cx)
-            .root_paths(cx)
-            .iter()
-            .map(|path| path.to_path_buf())
-            .collect();
-
-        cx.spawn_in(window, async move |_, cx| {
-            open_remote_project(
-                connection_options,
-                paths,
-                app_state,
-                OpenOptions {
-                    replace_window: Some(window_handle),
-                    ..Default::default()
-                },
-                cx,
-            )
-            .await?;
-            Ok(())
-        })
-        .detach_and_prompt_err("Failed to reconnect", window, cx, |_, _, _| None);
     }
 
     fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
@@ -144,32 +67,8 @@ impl DisconnectedOverlay {
 
 impl Render for DisconnectedOverlay {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let can_reconnect = matches!(self.host, Host::RemoteServerProject(..));
-
-        let message = match &self.host {
-            Host::CollabGuestProject => {
-                "Your connection to the remote project has been lost.".to_string()
-            }
-            Host::RemoteServerProject(options, server_not_running) => {
-                let autosave = if ProjectSettings::get_global(cx)
-                    .session
-                    .restore_unsaved_buffers
-                {
-                    "\nUnsaved changes are stored locally."
-                } else {
-                    ""
-                };
-                let reason = if *server_not_running {
-                    "process exiting unexpectedly"
-                } else {
-                    "not responding"
-                };
-                format!(
-                    "Your connection to {} has been lost due to the server {reason}.{autosave}",
-                    options.display_name(),
-                )
-            }
-        };
+        let message =
+            "Your connection to the remote project has been lost.".to_string();
 
         div()
             .track_focus(&self.focus_handle(cx))
@@ -197,16 +96,7 @@ impl Render for DisconnectedOverlay {
                                         .on_click(cx.listener(move |_, _, window, _| {
                                             window.remove_window();
                                         })),
-                                )
-                                .when(can_reconnect, |el| {
-                                    el.child(
-                                        Button::new("reconnect", "Reconnect")
-                                            .style(ButtonStyle::Filled)
-                                            .layer(ElevationIndex::ModalSurface)
-                                            .start_icon(Icon::new(IconName::ArrowCircle))
-                                            .on_click(cx.listener(Self::handle_reconnect)),
-                                    )
-                                }),
+                                ),
                         ),
                     ),
             )

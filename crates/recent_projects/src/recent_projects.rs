@@ -17,15 +17,13 @@ use fs::Fs;
 #[cfg(target_os = "windows")]
 mod wsl_picker;
 
-use remote::RemoteConnectionOptions;
-pub use remote_connection::{RemoteConnectionModal, connect};
-pub use remote_connections::{navigate_to_positions, open_remote_project};
+pub use remote_connections::{RemoteSettings, navigate_to_positions, open_remote_project};
 
 use disconnected_overlay::DisconnectedOverlay;
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    Subscription, Task, WeakEntity, Window, actions, px,
+    Subscription, Task, WeakEntity, Window, actions,
 };
 
 use picker::{
@@ -33,12 +31,10 @@ use picker::{
     highlighted_match_with_paths::{HighlightedMatch, HighlightedMatchWithPaths},
 };
 use project::{Worktree, git_store::Repository};
-pub use remote_connections::RemoteSettings;
 pub use remote_servers::RemoteServerProjects;
-use settings::{Settings, WorktreeId};
+use settings::WorktreeId;
 use ui_input::ErasedEditor;
 
-use dev_container::{DevContainerContext, find_devcontainer_configs};
 use ui::{
     ContextMenu, Divider, KeyBinding, ListItem, ListItemSpacing, ListSubHeader, PopoverMenu,
     PopoverMenuHandle, TintColor, Tooltip, prelude::*,
@@ -239,41 +235,12 @@ pub fn init(cx: &mut App) {
                 cx,
             );
 
-            let app_state = workspace.app_state().clone();
-            let window_handle = window.window_handle().downcast::<MultiWorkspace>();
-
             cx.spawn_in(window, async move |workspace, cx| {
                 use util::paths::SanitizedPath;
 
                 let Some(paths) = paths.await.log_err().flatten() else {
                     return;
                 };
-
-                let wsl_path = paths
-                    .iter()
-                    .find_map(util::paths::WslPath::from_path);
-
-                if let Some(util::paths::WslPath { distro, path }) = wsl_path {
-                    use remote::WslConnectionOptions;
-
-                    let connection_options = RemoteConnectionOptions::Wsl(WslConnectionOptions {
-                        distro_name: distro.to_string(),
-                        user: None,
-                    });
-
-                    let replace_window = match create_new_window {
-                        false => window_handle,
-                        true => None,
-                    };
-
-                    let open_options = workspace::OpenOptions {
-                        replace_window,
-                        ..Default::default()
-                    };
-
-                    open_remote_project(connection_options, vec![path.into()], app_state, open_options, cx).await.log_err();
-                    return;
-                }
 
                 let paths = paths
                     .into_iter()
@@ -310,33 +277,6 @@ pub fn init(cx: &mut App) {
             workspace.toggle_modal(window, cx, |window, cx| {
                 RemoteServerProjects::wsl(create_new_window, fs, window, handle, cx)
             });
-        });
-    });
-
-    #[cfg(target_os = "windows")]
-    cx.on_action(|open_wsl: &remote::OpenWslPath, cx| {
-        let open_wsl = open_wsl.clone();
-        with_active_or_new_workspace(cx, move |workspace, window, cx| {
-            let fs = workspace.project().read(cx).fs().clone();
-            add_wsl_distro(fs, &open_wsl.distro, cx);
-            let open_options = OpenOptions {
-                replace_window: window.window_handle().downcast::<MultiWorkspace>(),
-                ..Default::default()
-            };
-
-            let app_state = workspace.app_state().clone();
-
-            cx.spawn_in(window, async move |_, cx| {
-                open_remote_project(
-                    RemoteConnectionOptions::Wsl(open_wsl.distro.clone()),
-                    open_wsl.paths,
-                    app_state,
-                    open_options,
-                    cx,
-                )
-                .await
-            })
-            .detach();
         });
     });
 
@@ -427,42 +367,21 @@ pub fn init(cx: &mut App) {
     cx.observe_new(DisconnectedOverlay::register).detach();
 
     cx.on_action(|_: &OpenDevContainer, cx| {
-        with_active_or_new_workspace(cx, move |workspace, window, cx| {
-            if !workspace.project().read(cx).is_local() {
-                cx.spawn_in(window, async move |_, cx| {
-                    cx.prompt(
-                        gpui::PromptLevel::Critical,
-                        "Cannot open Dev Container from remote project",
-                        None,
-                        &["Ok"],
-                    )
-                    .await
-                    .ok();
-                })
-                .detach();
-                return;
-            }
-
-            let fs = workspace.project().read(cx).fs().clone();
-            let configs = find_devcontainer_configs(workspace, cx);
-            let app_state = workspace.app_state().clone();
-            let dev_container_context = DevContainerContext::from_workspace(workspace, cx);
-            let handle = cx.entity().downgrade();
-            workspace.toggle_modal(window, cx, |window, cx| {
-                RemoteServerProjects::new_dev_container(
-                    fs,
-                    configs,
-                    app_state,
-                    dev_container_context,
-                    window,
-                    handle,
-                    cx,
+        with_active_or_new_workspace(cx, move |_workspace, window, cx| {
+            cx.spawn_in(window, async move |_, cx| {
+                cx.prompt(
+                    gpui::PromptLevel::Critical,
+                    "Dev Container support has been removed",
+                    None,
+                    &["Ok"],
                 )
-            });
+                .await
+                .ok();
+            })
+            .detach();
         });
     });
 
-    // Subscribe to worktree additions to suggest opening the project in a dev container
     cx.observe_new(
         |workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Context<Workspace>| {
             let Some(window) = window else {
@@ -489,38 +408,6 @@ pub fn init(cx: &mut App) {
         },
     )
     .detach();
-}
-
-#[cfg(target_os = "windows")]
-pub fn add_wsl_distro(
-    fs: Arc<dyn project::Fs>,
-    connection_options: &remote::WslConnectionOptions,
-    cx: &App,
-) {
-    use gpui::ReadGlobal;
-    use settings::SettingsStore;
-
-    let distro_name = connection_options.distro_name.clone();
-    let user = connection_options.user.clone();
-    SettingsStore::global(cx).update_settings_file(fs, move |setting, _| {
-        let connections = setting
-            .remote
-            .wsl_connections
-            .get_or_insert(Default::default());
-
-        if !connections
-            .iter()
-            .any(|conn| conn.distro_name == distro_name && conn.user == user)
-        {
-            use std::collections::BTreeSet;
-
-            connections.push(settings::WslConnection {
-                distro_name,
-                user,
-                projects: BTreeSet::new(),
-            })
-        }
-    });
 }
 
 pub struct RecentProjects {
@@ -599,7 +486,7 @@ impl RecentProjects {
     ) {
         let weak = cx.entity().downgrade();
         let open_folders = get_open_folders(workspace, cx);
-        let project_connection_options = workspace.project().read(cx).remote_connection_options(cx);
+        let is_remote = workspace.project().read(cx).is_remote();
         let fs = Some(workspace.app_state().fs.clone());
 
         workspace.toggle_modal(window, cx, |window, cx| {
@@ -609,7 +496,7 @@ impl RecentProjects {
                 focus_handle,
                 open_folders,
                 sibling_workspace_ids,
-                project_connection_options,
+                is_remote,
                 ProjectPickerStyle::Modal,
             );
 
@@ -625,17 +512,17 @@ impl RecentProjects {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
-        let (open_folders, project_connection_options, fs) = workspace
+        let (open_folders, is_remote, fs) = workspace
             .upgrade()
             .map(|workspace| {
                 let workspace = workspace.read(cx);
                 (
                     get_open_folders(workspace, cx),
-                    workspace.project().read(cx).remote_connection_options(cx),
+                    workspace.project().read(cx).is_remote(),
                     Some(workspace.app_state().fs.clone()),
                 )
             })
-            .unwrap_or_else(|| (Vec::new(), None, None));
+            .unwrap_or_else(|| (Vec::new(), false, None));
 
         cx.new(|cx| {
             let delegate = RecentProjectsDelegate::new(
@@ -644,7 +531,7 @@ impl RecentProjects {
                 focus_handle,
                 open_folders,
                 sibling_workspace_ids,
-                project_connection_options,
+                is_remote,
                 ProjectPickerStyle::Popover,
             );
             let list = Self::new(delegate, fs, 20., window, cx);
@@ -705,7 +592,7 @@ pub struct RecentProjectsDelegate {
     // Flag to reset index when there is a new query vs not reset index when user delete an item
     reset_selected_match_index: bool,
     has_any_non_local_projects: bool,
-    project_connection_options: Option<RemoteConnectionOptions>,
+    is_remote_project: bool,
     focus_handle: FocusHandle,
     style: ProjectPickerStyle,
     actions_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -718,7 +605,7 @@ impl RecentProjectsDelegate {
         focus_handle: FocusHandle,
         open_folders: Vec<OpenFolderEntry>,
         sibling_workspace_ids: HashSet<WorkspaceId>,
-        project_connection_options: Option<RemoteConnectionOptions>,
+        is_remote_project: bool,
         style: ProjectPickerStyle,
     ) -> Self {
         let render_paths = style == ProjectPickerStyle::Modal;
@@ -732,8 +619,8 @@ impl RecentProjectsDelegate {
             create_new_window,
             render_paths,
             reset_selected_match_index: true,
-            has_any_non_local_projects: project_connection_options.is_some(),
-            project_connection_options,
+            has_any_non_local_projects: is_remote_project,
+            is_remote_project,
             focus_handle,
             style,
             actions_menu_handle: PopoverMenuHandle::default(),
@@ -755,7 +642,7 @@ impl RecentProjectsDelegate {
             .iter()
             .all(|(_, location, _, _)| matches!(location, SerializedWorkspaceLocation::Local));
         self.has_any_non_local_projects =
-            self.project_connection_options.is_some() || has_non_local_recent;
+            self.is_remote_project || has_non_local_recent;
     }
 }
 impl EventEmitter<DismissEvent> for RecentProjectsDelegate {}
@@ -1083,38 +970,8 @@ impl PickerDelegate for RecentProjectsDelegate {
                                     );
                             }
                         }
-                        SerializedWorkspaceLocation::Remote(mut connection) => {
-                            let app_state = workspace.app_state().clone();
-                            let replace_window = if replace_current_window {
-                                window.window_handle().downcast::<MultiWorkspace>()
-                            } else {
-                                None
-                            };
-                            let open_options = OpenOptions {
-                                replace_window,
-                                ..Default::default()
-                            };
-                            if let RemoteConnectionOptions::Ssh(connection) = &mut connection {
-                                RemoteSettings::get_global(cx)
-                                    .fill_connection_options_from_settings(connection);
-                            };
-                            let paths = candidate_workspace_paths.paths().to_vec();
-                            cx.spawn_in(window, async move |_, cx| {
-                                open_remote_project(
-                                    connection.clone(),
-                                    paths,
-                                    app_state,
-                                    open_options,
-                                    cx,
-                                )
-                                .await
-                            })
-                            .detach_and_prompt_err(
-                                "Failed to open project",
-                                window,
-                                cx,
-                                |_, _, _| None,
-                            );
+                        SerializedWorkspaceLocation::Remote(_) => {
+                            log::warn!("Opening remote projects from recent projects is not supported");
                         }
                     }
                 });
@@ -1185,7 +1042,11 @@ impl PickerDelegate for RecentProjectsDelegate {
                     )
                     .into_any_element();
 
-                let icon = icon_for_remote_connection(self.project_connection_options.as_ref());
+                let icon = if self.is_remote_project {
+                    IconName::Server
+                } else {
+                    IconName::Screen
+                };
 
                 Some(
                     ListItem::new(ix)
@@ -1255,16 +1116,15 @@ impl PickerDelegate for RecentProjectsDelegate {
                     .ordered_paths()
                     .map(|p| p.compact().to_string_lossy().to_string())
                     .collect();
-                let tooltip_path: SharedString = match &location {
-                    SerializedWorkspaceLocation::Remote(options) => {
-                        let host = options.display_name();
+                let tooltip_path: SharedString = match display_name_for_location(location) {
+                    Some(host) => {
                         if ordered_paths.len() == 1 {
                             format!("{} ({})", ordered_paths[0], host).into()
                         } else {
                             format!("{}\n({})", ordered_paths.join("\n"), host).into()
                         }
                     }
-                    _ => ordered_paths.join("\n").into(),
+                    None => ordered_paths.join("\n").into(),
                 };
 
                 let mut path_start_offset = 0;
@@ -1279,12 +1139,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                     })
                     .unzip();
 
-                let prefix = match &location {
-                    SerializedWorkspaceLocation::Remote(options) => {
-                        Some(SharedString::from(options.display_name()))
-                    }
-                    _ => None,
-                };
+                let prefix = display_name_for_location(location).map(SharedString::from);
 
                 let highlighted_match = HighlightedMatchWithPaths {
                     prefix,
@@ -1292,10 +1147,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                     paths,
                 };
 
-                let icon = icon_for_remote_connection(match location {
-                    SerializedWorkspaceLocation::Local => None,
-                    SerializedWorkspaceLocation::Remote(options) => Some(options),
-                });
+                let icon = icon_for_location(location);
 
                 let secondary_actions = h_flex()
                     .gap_1()
@@ -1356,16 +1208,15 @@ impl PickerDelegate for RecentProjectsDelegate {
                     .ordered_paths()
                     .map(|p| p.compact().to_string_lossy().to_string())
                     .collect();
-                let tooltip_path: SharedString = match &location {
-                    SerializedWorkspaceLocation::Remote(options) => {
-                        let host = options.display_name();
+                let tooltip_path: SharedString = match display_name_for_location(location) {
+                    Some(host) => {
                         if ordered_paths.len() == 1 {
                             format!("{} ({})", ordered_paths[0], host).into()
                         } else {
                             format!("{}\n({})", ordered_paths.join("\n"), host).into()
                         }
                     }
-                    _ => ordered_paths.join("\n").into(),
+                    None => ordered_paths.join("\n").into(),
                 };
 
                 let mut path_start_offset = 0;
@@ -1380,12 +1231,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                     })
                     .unzip();
 
-                let prefix = match &location {
-                    SerializedWorkspaceLocation::Remote(options) => {
-                        Some(SharedString::from(options.display_name()))
-                    }
-                    _ => None,
-                };
+                let prefix = display_name_for_location(location).map(SharedString::from);
 
                 let highlighted_match = HighlightedMatchWithPaths {
                     prefix,
@@ -1450,10 +1296,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                     )
                     .into_any_element();
 
-                let icon = icon_for_remote_connection(match location {
-                    SerializedWorkspaceLocation::Local => None,
-                    SerializedWorkspaceLocation::Remote(options) => Some(options),
-                });
+                let icon = icon_for_location(location);
 
                 Some(
                     ListItem::new(ix)
@@ -1635,16 +1478,17 @@ impl PickerDelegate for RecentProjectsDelegate {
     }
 }
 
-fn icon_for_remote_connection(options: Option<&RemoteConnectionOptions>) -> IconName {
-    match options {
-        None => IconName::Screen,
-        Some(options) => match options {
-            RemoteConnectionOptions::Ssh(_) => IconName::Server,
-            RemoteConnectionOptions::Wsl(_) => IconName::Linux,
-            RemoteConnectionOptions::Docker(_) => IconName::Box,
-            #[cfg(any(test, feature = "test-support"))]
-            RemoteConnectionOptions::Mock(_) => IconName::Server,
-        },
+fn icon_for_location(location: &SerializedWorkspaceLocation) -> IconName {
+    match location {
+        SerializedWorkspaceLocation::Local => IconName::Screen,
+        SerializedWorkspaceLocation::Remote(_) => IconName::Server,
+    }
+}
+
+fn display_name_for_location(location: &SerializedWorkspaceLocation) -> Option<String> {
+    match location {
+        SerializedWorkspaceLocation::Local => None,
+        SerializedWorkspaceLocation::Remote(_) => Some("Remote".to_string()),
     }
 }
 
@@ -2035,121 +1879,6 @@ mod tests {
                     .clone()
             })
             .unwrap()
-    }
-
-    #[gpui::test]
-    async fn test_open_dev_container_action_with_single_config(cx: &mut TestAppContext) {
-        let app_state = init_test(cx);
-
-        app_state
-            .fs
-            .as_fake()
-            .insert_tree(
-                path!("/project"),
-                json!({
-                    ".devcontainer": {
-                        "devcontainer.json": "{}"
-                    },
-                    "src": {
-                        "main.rs": "fn main() {}"
-                    }
-                }),
-            )
-            .await;
-
-        cx.update(|cx| {
-            open_paths(
-                &[PathBuf::from(path!("/project"))],
-                app_state,
-                workspace::OpenOptions::default(),
-                cx,
-            )
-        })
-        .await
-        .unwrap();
-
-        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
-        let multi_workspace = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
-
-        cx.run_until_parked();
-
-        // This dispatch triggers with_active_or_new_workspace -> MultiWorkspace::update
-        // -> Workspace::update -> toggle_modal -> new_dev_container.
-        // Before the fix, this panicked with "cannot read workspace::Workspace while
-        // it is already being updated" because new_dev_container and open_dev_container
-        // tried to read the Workspace entity through a WeakEntity handle while it was
-        // already leased by the outer update.
-        cx.dispatch_action(*multi_workspace, OpenDevContainer);
-
-        multi_workspace
-            .update(cx, |multi_workspace, _, cx| {
-                let modal = multi_workspace
-                    .workspace()
-                    .read(cx)
-                    .active_modal::<RemoteServerProjects>(cx);
-                assert!(
-                    modal.is_some(),
-                    "Dev container modal should be open after dispatching OpenDevContainer"
-                );
-            })
-            .unwrap();
-    }
-
-    #[gpui::test]
-    async fn test_open_dev_container_action_with_multiple_configs(cx: &mut TestAppContext) {
-        let app_state = init_test(cx);
-
-        app_state
-            .fs
-            .as_fake()
-            .insert_tree(
-                path!("/project"),
-                json!({
-                    ".devcontainer": {
-                        "rust": {
-                            "devcontainer.json": "{}"
-                        },
-                        "python": {
-                            "devcontainer.json": "{}"
-                        }
-                    },
-                    "src": {
-                        "main.rs": "fn main() {}"
-                    }
-                }),
-            )
-            .await;
-
-        cx.update(|cx| {
-            open_paths(
-                &[PathBuf::from(path!("/project"))],
-                app_state,
-                workspace::OpenOptions::default(),
-                cx,
-            )
-        })
-        .await
-        .unwrap();
-
-        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
-        let multi_workspace = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
-
-        cx.run_until_parked();
-
-        cx.dispatch_action(*multi_workspace, OpenDevContainer);
-
-        multi_workspace
-            .update(cx, |multi_workspace, _, cx| {
-                let modal = multi_workspace
-                    .workspace()
-                    .read(cx)
-                    .active_modal::<RemoteServerProjects>(cx);
-                assert!(
-                    modal.is_some(),
-                    "Dev container modal should be open after dispatching OpenDevContainer with multiple configs"
-                );
-            })
-            .unwrap();
     }
 
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {

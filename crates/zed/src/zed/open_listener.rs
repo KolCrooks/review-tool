@@ -13,9 +13,8 @@ use futures::future;
 use futures::{FutureExt, SinkExt, StreamExt};
 use git_ui::{file_diff_view::FileDiffView, multi_diff_view::MultiDiffView};
 use gpui::{App, AsyncApp, Global, WindowHandle};
-use recent_projects::{RemoteSettings, navigate_to_positions, open_remote_project};
-use remote::{RemoteConnectionOptions, WslConnectionOptions};
-use settings::Settings;
+use recent_projects::{navigate_to_positions, open_remote_project};
+use workspace::{RemoteConnectionOptions, SshConnectionOptions, WslConnectionOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -185,7 +184,7 @@ impl OpenRequest {
         Ok(())
     }
 
-    fn parse_ssh_file_path(&mut self, file: &str, cx: &App) -> Result<()> {
+    fn parse_ssh_file_path(&mut self, file: &str, _cx: &App) -> Result<()> {
         let url = url::Url::parse(file)?;
         let host = url
             .host()
@@ -197,13 +196,11 @@ impl OpenRequest {
             self.open_paths.is_empty(),
             "cannot open both local and ssh paths"
         );
-        let mut connection_options =
-            RemoteSettings::get_global(cx).connection_options_for(host, port, username);
-        if let Some(password) = url.password() {
-            connection_options.password = Some(password.to_string());
-        }
-
-        let connection_options = RemoteConnectionOptions::Ssh(connection_options);
+        let connection_options = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            host: host.into(),
+            port,
+            username,
+        });
         if let Some(ssh_connection) = &self.remote_connection {
             anyhow::ensure!(
                 *ssh_connection == connection_options,
@@ -518,17 +515,12 @@ async fn open_workspaces(
                     errored = true
                 }
             }
-            SerializedWorkspaceLocation::Remote(mut connection) => {
+            SerializedWorkspaceLocation::Remote(connection) => {
                 let app_state = app_state.clone();
-                if let RemoteConnectionOptions::Ssh(options) = &mut connection {
-                    cx.update(|cx| {
-                        RemoteSettings::get_global(cx)
-                            .fill_connection_options_from_settings(options)
-                    });
-                }
+                let location = SerializedWorkspaceLocation::Remote(connection);
                 cx.spawn(async move |cx| {
                     open_remote_project(
-                        connection,
+                        location,
                         workspace_paths.paths().to_vec(),
                         app_state,
                         open_options,
@@ -702,7 +694,7 @@ mod tests {
     use futures::poll;
     use gpui::{AppContext as _, TestAppContext};
     use language::LineEnding;
-    use remote::SshConnectionOptions;
+    use workspace::SshConnectionOptions;
     use rope::Rope;
     use serde_json::json;
     use std::{sync::Arc, task::Poll};
@@ -728,12 +720,6 @@ mod tests {
                 host: "localhost".into(),
                 username: Some("me".into()),
                 port: None,
-                password: None,
-                args: None,
-                port_forwards: None,
-                nickname: None,
-                upload_binary_over_ssh: false,
-                connection_timeout: None,
             })
         );
         assert_eq!(request.open_paths, vec!["/"]);

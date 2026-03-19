@@ -8,7 +8,8 @@ use std::{ops::Range, sync::Arc};
 
 use anyhow::Context as _;
 use client::zed_urls;
-use cloud_api_types::{ExtensionMetadata, ExtensionProvides};
+use extension::ExtensionProvides;
+use extension_host::ExtensionMetadata;
 use collections::{BTreeMap, BTreeSet};
 use editor::{Editor, EditorElement, EditorStyle};
 use extension_host::{ExtensionManifest, ExtensionOperation, ExtensionStore};
@@ -71,7 +72,7 @@ pub fn init(cx: &mut App) {
                         ExtensionCategoryFilter::AgentServers => ExtensionProvides::AgentServers,
                         ExtensionCategoryFilter::SlashCommands => ExtensionProvides::SlashCommands,
                         ExtensionCategoryFilter::IndexedDocsProviders => {
-                            ExtensionProvides::IndexedDocsProviders
+                            ExtensionProvides::SlashCommands
                         }
                         ExtensionCategoryFilter::Snippets => ExtensionProvides::Snippets,
                         ExtensionCategoryFilter::DebugAdapters => ExtensionProvides::DebugAdapters,
@@ -191,7 +192,6 @@ fn extension_provides_label(provides: ExtensionProvides) -> &'static str {
         ExtensionProvides::ContextServers => "MCP Servers",
         ExtensionProvides::AgentServers => "Agent Servers",
         ExtensionProvides::SlashCommands => "Slash Commands",
-        ExtensionProvides::IndexedDocsProviders => "Indexed Docs Providers",
         ExtensionProvides::Snippets => "Snippets",
         ExtensionProvides::DebugAdapters => "Debug Adapters",
     }
@@ -546,7 +546,7 @@ impl ExtensionsPage {
                     let versions = versions.await?;
                     let latest = versions
                         .into_iter()
-                        .max_by_key(|v| v.published_at)
+                        .max_by_key(|v| v.published_at.clone())
                         .context("no extension found")?;
                     Ok(vec![latest])
                 })
@@ -828,8 +828,7 @@ impl ExtensionsPage {
                                             .iter()
                                             .filter_map(|provides| {
                                                 match provides {
-                                                    ExtensionProvides::SlashCommands
-                                                    | ExtensionProvides::IndexedDocsProviders => {
+                                                    ExtensionProvides::SlashCommands => {
                                                         return None;
                                                     }
                                                     _ => {}
@@ -1812,8 +1811,7 @@ impl Render for ExtensionsPage {
                     )
                     .children(ExtensionProvides::iter().filter_map(|provides| {
                         match provides {
-                            ExtensionProvides::SlashCommands
-                            | ExtensionProvides::IndexedDocsProviders => return None,
+                            ExtensionProvides::SlashCommands => return None,
                             _ => {}
                         }
 

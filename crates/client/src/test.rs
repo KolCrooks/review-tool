@@ -2,17 +2,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
-use cloud_api_client::{
-    AuthenticatedUser, GetAuthenticatedUserResponse, KnownOrUnknown, Plan, PlanInfo,
-};
-use cloud_llm_client::{CurrentUsage, UsageData, UsageLimit};
 use futures::{StreamExt, stream::BoxStream};
 use gpui::{AppContext as _, Entity, TestAppContext};
 use http_client::{AsyncBody, Method, Request, http};
 use parking_lot::Mutex;
 use rpc::{ConnectionId, Peer, Receipt, TypedEnvelope, proto};
 
-use crate::{Client, Connection, Credentials, EstablishConnectionError, UserStore};
+use crate::{
+    AuthenticatedUser, Client, Connection, Credentials, CurrentUsage, EstablishConnectionError,
+    GetAuthenticatedUserResponse, KnownOrUnknown, Plan, PlanInfo, UsageData, UsageLimit, UserStore,
+};
 
 pub struct FakeServer {
     peer: Arc<Peer>,

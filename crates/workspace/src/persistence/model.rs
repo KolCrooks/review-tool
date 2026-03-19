@@ -10,11 +10,10 @@ use db::sqlez::{
     bindable::{Bind, Column, StaticColumnCount},
     statement::Statement,
 };
-use gpui::{AsyncWindowContext, Entity, WeakEntity, WindowId};
+use gpui::{AsyncWindowContext, Entity, SharedString, WeakEntity, WindowId};
 
 use language::{Toolchain, ToolchainScope};
 use project::{Project, debugger::breakpoint_store::SourceBreakpoint};
-use remote::RemoteConnectionOptions;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -34,6 +33,43 @@ pub(crate) enum RemoteConnectionKind {
     Ssh,
     Wsl,
     Docker,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub enum RemoteConnectionOptions {
+    Ssh(SshConnectionOptions),
+    Wsl(WslConnectionOptions),
+    Docker(DockerConnectionOptions),
+    #[cfg(any(test, feature = "test-support"))]
+    Mock(MockRemoteConnectionOptions),
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct MockRemoteConnectionOptions {
+    pub id: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct SshConnectionOptions {
+    pub host: SharedString,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct WslConnectionOptions {
+    pub distro_name: String,
+    pub user: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct DockerConnectionOptions {
+    pub container_id: String,
+    pub name: String,
+    pub remote_user: String,
+    pub upload_binary_over_docker_exec: bool,
+    pub use_podman: bool,
 }
 
 #[derive(Debug, PartialEq, Clone)]
