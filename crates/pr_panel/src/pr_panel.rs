@@ -195,23 +195,18 @@ impl PrPanel {
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = client
-                .list_pull_requests(&repo_info, "open", 100, 1)
+                .list_pull_requests(&repo_info, "open", 30, 1)
                 .await;
 
             match result {
                 Ok(prs) => {
-                    let mut pr_with_status = Vec::with_capacity(prs.len());
-                    for pr in prs {
-                        let reviews = client
-                            .list_reviews(&repo_info, pr.number)
-                            .await
-                            .unwrap_or_default();
-                        let review_status = pr.review_status(&reviews);
-                        pr_with_status.push(PrWithReviewStatus {
-                            pull_request: pr,
-                            review_status,
-                        });
-                    }
+                    let pr_with_status: Vec<PrWithReviewStatus> = prs
+                        .into_iter()
+                        .map(|pull_request| PrWithReviewStatus {
+                            pull_request,
+                            review_status: ReviewStatusSummary::Pending,
+                        })
+                        .collect();
 
                     this.update_in(cx, |panel, _window, cx| {
                         panel.pull_requests = pr_with_status;
@@ -220,6 +215,59 @@ impl PrPanel {
                         cx.notify();
                     })
                     .ok();
+
+                    // Fetch review statuses concurrently in the background.
+                    // Process in batches to avoid overwhelming the API.
+                    let pr_numbers: Vec<u64> = this
+                        .update(cx, |panel, _cx| {
+                            panel
+                                .pull_requests
+                                .iter()
+                                .map(|pr| pr.pull_request.number)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    const BATCH_SIZE: usize = 8;
+                    for batch in pr_numbers.chunks(BATCH_SIZE) {
+                        let mut handles = Vec::with_capacity(batch.len());
+                        for &number in batch {
+                            let client = client.clone();
+                            let repo_info = repo_info.clone();
+                            handles.push(cx.background_executor().spawn(async move {
+                                let reviews = client
+                                    .list_reviews(&repo_info, number)
+                                    .await
+                                    .unwrap_or_default();
+                                (number, reviews)
+                            }));
+                        }
+
+                        let mut results = Vec::with_capacity(handles.len());
+                        for handle in handles {
+                            results.push(handle.await);
+                        }
+
+                        let update_ok = this
+                            .update(cx, |panel, cx| {
+                                for (number, reviews) in results {
+                                    if let Some(entry) = panel
+                                        .pull_requests
+                                        .iter_mut()
+                                        .find(|pr| pr.pull_request.number == number)
+                                    {
+                                        entry.review_status =
+                                            entry.pull_request.review_status(&reviews);
+                                    }
+                                }
+                                cx.notify();
+                            })
+                            .is_ok();
+
+                        if !update_ok {
+                            break;
+                        }
+                    }
                 }
                 Err(error) => {
                     log::error!("Failed to fetch PRs: {:?}", error);
