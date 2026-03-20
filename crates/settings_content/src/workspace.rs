@@ -920,3 +920,25 @@ impl DocumentSymbols {
         self == &Self::On
     }
 }
+
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
+pub struct PrPanelSettingsContent {
+    /// Whether to show the PR panel button in the status bar.
+    ///
+    /// Default: true
+    pub button: Option<bool>,
+    /// Customize default width (in pixels) taken by the PR panel.
+    ///
+    /// Default: 300
+    #[serde(serialize_with = "crate::serialize_optional_f32_with_two_decimal_places")]
+    pub default_width: Option<f32>,
+    /// The position of the PR panel.
+    ///
+    /// Default: left
+    pub dock: Option<DockSide>,
+    /// Auto-refresh interval in seconds. Set to 0 to disable.
+    ///
+    /// Default: 300
+    pub auto_refresh_interval_secs: Option<u64>,
+}

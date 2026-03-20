@@ -37,6 +37,7 @@ members = [
     "crates/fuzzy",
     "crates/git",
     "crates/git_graph",
+    "crates/github_api",
     "crates/git_hosting_providers",
     "crates/git_ui",
     "crates/go_to_line",
@@ -84,6 +85,7 @@ members = [
     "crates/paths",
     "crates/picker",
     "crates/platform_title_bar",
+    "crates/pr_panel",
     "crates/prettier",
     "crates/project",
     "crates/project_benchmarks",
@@ -214,6 +216,7 @@ git = { path = "crates/git" }
 git_graph = { path = "crates/git_graph" }
 git_hosting_providers = { path = "crates/git_hosting_providers" }
 git_ui = { path = "crates/git_ui" }
+github_api = { path = "crates/github_api" }
 go_to_line = { path = "crates/go_to_line" }
 gpui = { path = "crates/gpui", default-features = false }
 gpui_linux = { path = "crates/gpui_linux", default-features = false }
@@ -261,6 +264,7 @@ panel = { path = "crates/panel" }
 paths = { path = "crates/paths" }
 perf = { path = "tooling/perf" }
 picker = { path = "crates/picker" }
+pr_panel = { path = "crates/pr_panel" }
 prettier = { path = "crates/prettier" }
 settings_profile_selector = { path = "crates/settings_profile_selector" }
 project = { path = "crates/project" }

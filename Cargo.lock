@@ -4313,6 +4313,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "github_api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures",
+ "git",
+ "http_client",
+ "log",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "gl_generator"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8819,6 +8834,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
+]
+
+[[package]]
+name = "pr_panel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "collections",
+ "db",
+ "fs",
+ "git",
+ "github_api",
+ "gpui",
+ "http_client",
+ "log",
+ "menu",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "settings_content",
+ "theme",
+ "time",
+ "time_format",
+ "ui",
+ "util",
+ "workspace",
+ "worktree",
+ "zed_actions",
 ]
 
 [[package]]
@@ -15754,6 +15799,7 @@ dependencies = [
  "paths",
  "picker",
  "pkg-config",
+ "pr_panel",
  "pretty_assertions",
  "profiling",
  "project",
