@@ -7,7 +7,21 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::sync::Arc;
 
+use std::process::Command;
+
 const GITHUB_API_URL: &str = "https://api.github.com";
+
+fn token_from_gh_cli() -> Option<String> {
+    let output = Command::new("gh")
+        .args(["auth", "token"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let token = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    if token.is_empty() { None } else { Some(token) }
+}
 
 #[derive(Debug, Clone)]
 pub struct RepoInfo {
@@ -254,7 +268,9 @@ pub struct GitHubApiClient {
 
 impl GitHubApiClient {
     pub fn new(http: Arc<dyn HttpClient>) -> Self {
-        let token = std::env::var("GITHUB_TOKEN").ok();
+        let token = std::env::var("GITHUB_TOKEN")
+            .ok()
+            .or_else(token_from_gh_cli);
         Self { http, token }
     }
 
