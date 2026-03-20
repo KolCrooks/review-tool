@@ -772,6 +772,15 @@ impl PrDetailView {
         let workspace = self.workspace.clone();
 
         let task = cx.spawn_in(window, async move |this, cx| {
+            if let Err(error) = check_worktree_clean(&working_dir).await {
+                this.update(cx, |view, cx| {
+                    view.checkout_state = CheckoutState::Error(error.to_string());
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
+
             let fetch_result = fetch_pr_branch(&working_dir, pr_number, &head_ref).await;
 
             if let Err(error) = fetch_result {
@@ -838,13 +847,37 @@ impl PrDetailView {
     }
 }
 
+async fn check_worktree_clean(working_dir: &Path) -> anyhow::Result<()> {
+    let output = util::command::Command::new("git")
+        .arg("status")
+        .arg("--porcelain")
+        .current_dir(working_dir)
+        .output()
+        .await
+        .context("Failed to check git status")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("git status failed: {}", stderr.trim());
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !stdout.trim().is_empty() {
+        anyhow::bail!(
+            "Working tree has uncommitted changes. Commit or stash them before checking out a PR."
+        );
+    }
+
+    Ok(())
+}
+
 async fn fetch_pr_branch(
     working_dir: &Path,
     pr_number: u64,
     head_ref: &str,
 ) -> anyhow::Result<()> {
     let local_branch = format!("pr-{}", pr_number);
-    let refspec = format!("pull/{}/head:{}", pr_number, local_branch);
+    let refspec = format!("+pull/{}/head:{}", pr_number, local_branch);
 
     log::info!(
         "Fetching PR #{} ({}) into branch {}",
