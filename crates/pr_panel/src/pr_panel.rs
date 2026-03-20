@@ -65,6 +65,7 @@ pub enum PrSort {
 struct PrWithReviewStatus {
     pull_request: PullRequest,
     review_status: ReviewStatusSummary,
+    reviews_fetched: bool,
 }
 
 pub struct PrPanel {
@@ -205,6 +206,7 @@ impl PrPanel {
                         .map(|pull_request| PrWithReviewStatus {
                             pull_request,
                             review_status: ReviewStatusSummary::Pending,
+                            reviews_fetched: false,
                         })
                         .collect();
 
@@ -215,59 +217,6 @@ impl PrPanel {
                         cx.notify();
                     })
                     .ok();
-
-                    // Fetch review statuses concurrently in the background.
-                    // Process in batches to avoid overwhelming the API.
-                    let pr_numbers: Vec<u64> = this
-                        .update(cx, |panel, _cx| {
-                            panel
-                                .pull_requests
-                                .iter()
-                                .map(|pr| pr.pull_request.number)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    const BATCH_SIZE: usize = 8;
-                    for batch in pr_numbers.chunks(BATCH_SIZE) {
-                        let mut handles = Vec::with_capacity(batch.len());
-                        for &number in batch {
-                            let client = client.clone();
-                            let repo_info = repo_info.clone();
-                            handles.push(cx.background_executor().spawn(async move {
-                                let reviews = client
-                                    .list_reviews(&repo_info, number)
-                                    .await
-                                    .unwrap_or_default();
-                                (number, reviews)
-                            }));
-                        }
-
-                        let mut results = Vec::with_capacity(handles.len());
-                        for handle in handles {
-                            results.push(handle.await);
-                        }
-
-                        let update_ok = this
-                            .update(cx, |panel, cx| {
-                                for (number, reviews) in results {
-                                    if let Some(entry) = panel
-                                        .pull_requests
-                                        .iter_mut()
-                                        .find(|pr| pr.pull_request.number == number)
-                                    {
-                                        entry.review_status =
-                                            entry.pull_request.review_status(&reviews);
-                                    }
-                                }
-                                cx.notify();
-                            })
-                            .is_ok();
-
-                        if !update_ok {
-                            break;
-                        }
-                    }
                 }
                 Err(error) => {
                     log::error!("Failed to fetch PRs: {:?}", error);
@@ -282,6 +231,47 @@ impl PrPanel {
         });
 
         self.refresh_task = Some(task);
+    }
+
+    fn fetch_reviews_for_pr(
+        &mut self,
+        pr_number: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let already_fetched = self
+            .pull_requests
+            .iter()
+            .any(|pr| pr.pull_request.number == pr_number && pr.reviews_fetched);
+        if already_fetched {
+            return;
+        }
+
+        let client = self.github_client.clone();
+        let Some(repo_info) = self.repo_info.clone() else {
+            return;
+        };
+
+        cx.spawn_in(window, async move |this, cx| {
+            let reviews = client
+                .list_reviews(&repo_info, pr_number)
+                .await
+                .unwrap_or_default();
+
+            this.update(cx, |panel, cx| {
+                if let Some(entry) = panel
+                    .pull_requests
+                    .iter_mut()
+                    .find(|pr| pr.pull_request.number == pr_number)
+                {
+                    entry.review_status = entry.pull_request.review_status(&reviews);
+                    entry.reviews_fetched = true;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn start_auto_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -456,8 +446,9 @@ impl PrPanel {
         ListItem::new(SharedString::from(format!("pr-{}", pr_number)))
             .spacing(ListItemSpacing::Sparse)
             .toggle_state(is_selected)
-            .on_click(cx.listener(move |this, _event, _window, cx| {
+            .on_click(cx.listener(move |this, _event, window, cx| {
                 this.selected_index = Some(index);
+                this.fetch_reviews_for_pr(pr_number, window, cx);
                 cx.notify();
             }))
             .child(
