@@ -78,12 +78,16 @@ Kept: `telemetry` + `telemetry_events` (too many callsites; events become no-ops
 
 Removed all keybindings referencing deleted crate actions from all three platform keymaps (`default-macos.json`, `default-linux.json`, `default-windows.json`). ~30 entire context sections removed per file, plus individual bindings from mixed sections.
 
+### Phase 5 — Title Bar Fix ✅ DONE
+
+Fixed collaborator list stub in `title_bar/collab.rs` — the empty zero-width div broke `justify_between` layout, causing macOS traffic lights to overlap content. Made the stub a flex spacer (`flex_1().w_full()`).
+
 ### Actual Impact
 
 - **~72 crate directories deleted** across all phases
 - `cargo check` passes cleanly (warnings only)
 - All three platform keymaps cleaned
-- App launches with: editor, themes, git UI, terminal, project panel, outline panel, search, file finder, extensions, settings, diagnostics, markdown preview
+- App launches with: editor, themes, git UI, terminal, project panel, PR panel, outline panel, search, file finder, extensions, settings, diagnostics, markdown preview
 
 ---
 
@@ -367,7 +371,7 @@ The main work is bridging the existing local comment system to GitHub's API.
 
 - [x] Create `crates/github_api/` crate
   - [x] GitHub REST API client with typed endpoints
-  - [x] Auth via `GITHUB_TOKEN` env var
+  - [x] Auth via `GITHUB_TOKEN` env var, with `gh auth token` CLI fallback
   - [x] PR list endpoint: `GET /repos/{owner}/{repo}/pulls`
   - [x] PR detail endpoint: `GET /repos/{owner}/{repo}/pulls/{number}`
   - [x] PR comments endpoint: `GET /repos/{owner}/{repo}/pulls/{number}/comments`
@@ -378,14 +382,15 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [x] Submit review endpoint: `POST /repos/{owner}/{repo}/pulls/{number}/reviews`
   - [ ] Rate limiting / pagination support
   - [x] Error handling (auth failures, network errors, rate limits)
+  - [x] Unit tests (repo URL parsing, review status summary)
 - [x] Create `crates/pr_panel/` crate
   - [x] Implement `Panel` trait (position: Left, priority: 1)
   - [x] Implement `Render` with PR list UI
   - [x] Implement `Focusable` + `EventEmitter<PanelEvent>`
-  - [x] Auto-detect owner/repo from git remote
-  - [x] Fetch + display open PRs on panel activate
+  - [x] Auto-detect owner/repo from git remote (via GitStore)
+  - [x] Fetch + display open PRs on panel activate (page size 30)
   - [x] PR list items: number, title, author avatar, labels, review status, age
-  - [x] Click to select
+  - [x] Click to select + lazy-load review status per PR on click
   - [x] Refresh button + auto-refresh timer
   - [ ] Filter controls: author, label, review status, search text
   - [ ] Sort controls: newest, oldest, most commented, recently updated
@@ -393,6 +398,7 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [x] Empty state when no PRs
   - [x] Register panel in `crates/zed/src/main.rs` initialization
   - [x] Add settings: `pr_panel.auto_refresh_interval`, `pr_panel.default_width`, `pr_panel.dock`, `pr_panel.button`
+  - [x] Panel serialization (width persistence via KeyValueStore)
 
 ### Phase 2 — PR Detail View + Checkout
 
@@ -512,8 +518,8 @@ The main work is bridging the existing local comment system to GitHub's API.
 - [ ] Handle PR state changes (merged, closed) during review
 - [ ] Workspace serialization: restore review session on reopen
 - [ ] Error states and empty states throughout
-- [ ] Performance: lazy-load PR details, paginate comment threads
-- [ ] Tests for GitHub API client
+- [x] Performance: lazy-load review status on click, reduced page size
+- [x] Tests for GitHub API client (4 tests)
 - [ ] Tests for PR panel
 - [ ] Tests for review session lifecycle
 - [ ] Tests for comment sync
