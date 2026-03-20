@@ -9,7 +9,7 @@ impl TitleBar {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div().id("collaborator-list")
+        div().id("collaborator-list").flex_1().w_full()
     }
 
     pub(crate) fn render_call_controls(
