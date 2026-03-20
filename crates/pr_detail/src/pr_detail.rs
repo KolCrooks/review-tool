@@ -79,15 +79,6 @@ fn end_review(window: &mut Window, cx: &mut App) {
                         log::error!("Failed to switch back to {}: {}", branch, error);
                     }
 
-                    if working_dir.join(".jj").exists() {
-                        let _ = util::command::Command::new("jj")
-                            .arg("workspace")
-                            .arg("update-stale")
-                            .current_dir(&*working_dir)
-                            .output()
-                            .await;
-                    }
-
                     anyhow::Ok(())
                 }
             })
@@ -922,42 +913,24 @@ async fn get_current_branch(working_dir: &Path) -> anyhow::Result<String> {
 }
 
 async fn check_worktree_clean(working_dir: &Path) -> anyhow::Result<()> {
-    let is_jj = working_dir.join(".jj").exists();
+    let output = util::command::Command::new("git")
+        .arg("status")
+        .arg("--porcelain")
+        .current_dir(working_dir)
+        .output()
+        .await
+        .context("Failed to check git status")?;
 
-    if is_jj {
-        // In a jj repo, check via jj status — git status may show jj-managed noise.
-        // jj repos always have a working copy change, so we just check for conflicts.
-        let output = util::command::Command::new("jj")
-            .arg("status")
-            .current_dir(working_dir)
-            .output()
-            .await
-            .context("Failed to check jj status")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("git status failed: {}", stderr.trim());
+    }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if stdout.contains("conflict") {
-            anyhow::bail!("Working tree has conflicts. Resolve them before checking out a PR.");
-        }
-    } else {
-        let output = util::command::Command::new("git")
-            .arg("status")
-            .arg("--porcelain")
-            .current_dir(working_dir)
-            .output()
-            .await
-            .context("Failed to check git status")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("git status failed: {}", stderr.trim());
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if !stdout.trim().is_empty() {
-            anyhow::bail!(
-                "Working tree has uncommitted changes. Commit or stash them before checking out a PR."
-            );
-        }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !stdout.trim().is_empty() {
+        anyhow::bail!(
+            "Working tree has uncommitted changes. Commit or stash them before checking out a PR."
+        );
     }
 
     Ok(())
@@ -1009,18 +982,6 @@ async fn checkout_branch(working_dir: &Path, branch: &str) -> anyhow::Result<()>
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("git checkout failed: {}", stderr.trim());
-    }
-
-    // If this is a jj-managed repo, reconcile jj's state with the git checkout
-    // so that the diff view doesn't show inflated counts.
-    if working_dir.join(".jj").exists() {
-        log::info!("jj repo detected, running workspace update-stale");
-        let _ = util::command::Command::new("jj")
-            .arg("workspace")
-            .arg("update-stale")
-            .current_dir(working_dir)
-            .output()
-            .await;
     }
 
     Ok(())

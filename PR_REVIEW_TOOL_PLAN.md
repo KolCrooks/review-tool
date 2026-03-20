@@ -426,9 +426,7 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [x] `EndReview` action clears global state and switches back to previous branch
   - [x] Title bar "End Review" button dispatches action
 - [x] Implement checkout flow (basic)
-  - [ ] Detect VCS tool (jj vs git) from environment
-  - [ ] jj path: `jj git fetch` + `jj new {bookmark}`
-  - [x] git path: `git fetch origin pull/{n}/head:pr-{n}` + `git checkout pr-{n}`
+  - [x] `git fetch origin pull/{n}/head:pr-{n}` + `git checkout pr-{n}`
   - [x] Show progress indicator during fetch/checkout (button label changes)
   - [x] Pre-checkout dirty worktree check with clear error message
   - [x] Force-update refspec (+prefix) for re-fetching force-pushed PRs
