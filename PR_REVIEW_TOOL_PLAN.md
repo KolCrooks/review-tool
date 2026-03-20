@@ -392,8 +392,9 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [x] PR list items: number, title, author avatar, labels, review status, age
   - [x] Click to select + lazy-load review status per PR on click
   - [x] Refresh button + auto-refresh timer
-  - [ ] Filter controls: author, label, review status, search text
-  - [ ] Sort controls: newest, oldest, most commented, recently updated
+  - [x] Search filter: type to filter PRs by title, number, or author
+  - [x] Sort toggle: cycle through Recently Updated / Newest / Oldest
+  - [x] Keyboard navigation: arrow keys to select, enter to open, escape to clear search
   - [x] Loading/error states
   - [x] Empty state when no PRs
   - [x] Register panel in `crates/zed/src/main.rs` initialization
@@ -419,15 +420,19 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [x] Register as openable item in workspace (init in main.rs, click-to-open from PR panel)
 - [ ] Create `crates/review_session/` crate
   - [x] `ActiveReview` global state (lightweight — tracks PR number, title, repo name)
+  - [x] `ActiveReview` tracks previous branch and working dir for restoration
   - [ ] Full `ReviewSession` entity with comments, diff mode, tour state
   - [ ] Emit events on session start/end/update
-  - [ ] "End Review" action to tear down session
+  - [x] `EndReview` action clears global state and switches back to previous branch
+  - [x] Title bar "End Review" button dispatches action
 - [x] Implement checkout flow (basic)
   - [ ] Detect VCS tool (jj vs git) from environment
   - [ ] jj path: `jj git fetch` + `jj new {bookmark}`
   - [x] git path: `git fetch origin pull/{n}/head:pr-{n}` + `git checkout pr-{n}`
   - [x] Show progress indicator during fetch/checkout (button label changes)
-  - [ ] Handle errors (dirty worktree, conflicts)
+  - [x] Pre-checkout dirty worktree check with clear error message
+  - [x] Force-update refspec (+prefix) for re-fetching force-pushed PRs
+  - [x] Previous branch captured and restored on end review
   - [x] Error display for network/fetch/checkout failures
   - [x] After checkout: open `ProjectDiff` via `BranchDiff` action
   - [x] Show "Reviewing PR #N" in title bar (via `ActiveReview` global)
@@ -502,9 +507,8 @@ The main work is bridging the existing local comment system to GitHub's API.
 
 ### Phase 7 — Polish
 
-- [ ] Keyboard shortcuts
-  - [ ] `cmd+shift+p` → open PR list panel
-  - [ ] `cmd+shift+r` → start review for selected PR
+- [x] Keyboard shortcuts (partial)
+  - [x] `ctrl+shift+r` → toggle PR panel focus (macOS + Linux keymaps)
   - [ ] `cmd+]` / `cmd+[` → next/previous tour step
   - [ ] `cmd+shift+d` → toggle diff mode (git/semantic)
   - [ ] `cmd+shift+c` → add inline comment at cursor
@@ -516,7 +520,7 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [ ] `review_tool.llm_api_key`
   - [ ] `review_tool.llm_model`
   - [ ] `review_tool.tour_auto_generate` (bool)
-- [ ] Title bar integration: show "Reviewing PR #N — repo" when in review mode
+- [x] Title bar integration: show "Reviewing PR #N" with end review button
 - [ ] Status bar: review session indicator with quick actions
 - [ ] Notification when new comments arrive on active PR
 - [ ] Handle PR state changes (merged, closed) during review
