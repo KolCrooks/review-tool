@@ -20,6 +20,7 @@ db.workspace = true
 fs.workspace = true
 git.workspace = true
 github_api.workspace = true
+pr_detail.workspace = true
 gpui.workspace = true
 http_client.workspace = true
 log.workspace = true

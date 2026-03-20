@@ -8837,6 +8837,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "pr_detail"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "collections",
+ "emojis",
+ "futures",
+ "git_ui",
+ "github_api",
+ "gpui",
+ "http_client",
+ "language",
+ "log",
+ "markdown",
+ "project",
+ "serde",
+ "settings",
+ "theme",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "pr_panel"
 version = "0.1.0"
 dependencies = [
@@ -8851,6 +8876,7 @@ dependencies = [
  "http_client",
  "log",
  "menu",
+ "pr_detail",
  "project",
  "serde",
  "serde_json",
@@ -15799,6 +15825,7 @@ dependencies = [
  "paths",
  "picker",
  "pkg-config",
+ "pr_detail",
  "pr_panel",
  "pretty_assertions",
  "profiling",

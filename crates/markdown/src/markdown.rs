@@ -29,8 +29,9 @@ use gpui::{
     AnyElement, App, BorderStyle, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Edges, Entity,
     FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId, Hitbox, Hsla, Image,
     ImageFormat, KeyContext, Length, MouseButton, MouseDownEvent, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, Point, ScrollHandle, Stateful, StrikethroughStyle, StyleRefinement, StyledText,
-    Task, TextLayout, TextRun, TextStyle, TextStyleRefinement, actions, img, point, quad,
+    MouseUpEvent, Point, ScrollHandle, SharedString, Stateful, StrikethroughStyle,
+    StyleRefinement, StyledText, Task, TextLayout, TextRun, TextStyle, TextStyleRefinement,
+    actions, img, point, quad,
 };
 use language::{CharClassifier, Language, LanguageRegistry, Rope};
 use parser::CodeBlockMetadata;
@@ -249,6 +250,7 @@ pub struct Markdown {
     copied_code_blocks: HashSet<ElementId>,
     code_block_scroll_handles: BTreeMap<usize, ScrollHandle>,
     context_menu_selected_text: Option<String>,
+    expanded_details_blocks: HashSet<usize>,
 }
 
 struct Options {
@@ -319,6 +321,7 @@ impl Markdown {
             copied_code_blocks: HashSet::default(),
             code_block_scroll_handles: BTreeMap::default(),
             context_menu_selected_text: None,
+            expanded_details_blocks: HashSet::default(),
         };
         this.parse(cx);
         this
@@ -344,6 +347,7 @@ impl Markdown {
             copied_code_blocks: HashSet::default(),
             code_block_scroll_handles: BTreeMap::default(),
             context_menu_selected_text: None,
+            expanded_details_blocks: HashSet::default(),
         };
         this.parse(cx);
         this
@@ -1038,11 +1042,12 @@ impl Element for MarkdownElement {
             self.style.base_text_style.clone(),
             self.style.syntax.clone(),
         );
-        let (parsed_markdown, images) = {
+        let (parsed_markdown, images, expanded_details) = {
             let markdown = self.markdown.read(cx);
             (
                 markdown.parsed_markdown.clone(),
                 markdown.images_by_source_offset.clone(),
+                markdown.expanded_details_blocks.clone(),
             )
         };
         let markdown_end = if let Some(last) = parsed_markdown.events.last() {
@@ -1054,6 +1059,14 @@ impl Element for MarkdownElement {
 
         let mut current_img_block_range: Option<Range<usize>> = None;
         for (index, (range, event)) in parsed_markdown.events.iter().enumerate() {
+            // When inside a collapsed <details> block, skip all non-Html events.
+            // Html events still need to be processed to detect </details>.
+            if let Some(details) = &builder.details_block {
+                if !details.is_expanded && !matches!(event, MarkdownEvent::Html) {
+                    continue;
+                }
+            }
+
             // Skip alt text for images that rendered
             if let Some(current_img_block_range) = &current_img_block_range
                 && current_img_block_range.end > range.end
@@ -1476,16 +1489,189 @@ impl Element for MarkdownElement {
                     if builder.html_comment {
                         continue;
                     }
-                    builder.push_text(html, range.clone());
+
+                    let html_lower = html.trim().to_lowercase();
+
+                    if html_lower.starts_with("<details") {
+                        let starts_open = html_lower.contains("open");
+                        let source_start = range.start;
+                        let toggled = expanded_details.contains(&source_start);
+                        let is_expanded = starts_open != toggled;
+
+                        let summary_text = extract_summary_text(html);
+
+                        let markdown_handle = self.markdown.clone();
+                        let toggle_handler = Arc::new(
+                            move |_event: &gpui::ClickEvent,
+                                  _window: &mut Window,
+                                  cx: &mut App| {
+                                markdown_handle.update(cx, |this, cx| {
+                                    if this.expanded_details_blocks.contains(&source_start) {
+                                        this.expanded_details_blocks.remove(&source_start);
+                                    } else {
+                                        this.expanded_details_blocks.insert(source_start);
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        );
+
+                        builder.push_div(div().mb_2(), range, markdown_end);
+
+                        builder.modify_current_div(move |el| {
+                            let disclosure = ui::Disclosure::new(
+                                ElementId::Name(
+                                    format!("details-{}", source_start).into(),
+                                ),
+                                is_expanded,
+                            )
+                            .on_click(move |event, window, cx| {
+                                toggle_handler(event, window, cx)
+                            });
+
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(disclosure)
+                                    .child(
+                                        ui::Label::new(summary_text)
+                                            .size(ui::LabelSize::Small),
+                                    ),
+                            )
+                        });
+
+                        builder.details_block = Some(DetailsBlockState {
+                            source_start,
+                            is_expanded,
+                        });
+                        continue;
+                    }
+
+                    if html_lower.contains("</details") {
+                        if builder.details_block.is_some() {
+                            builder.details_block = None;
+                            builder.pop_div();
+                        }
+                        continue;
+                    }
+
+                    if builder.details_block.is_some() {
+                        continue;
+                    }
+
+                    let stripped = strip_html_tags(html);
+                    if !stripped.trim().is_empty() {
+                        builder.push_text(&stripped, range.clone());
+                    }
                 }
                 MarkdownEvent::InlineHtml => {
                     let html = &parsed_markdown.source[range.clone()];
-                    if html.starts_with("<code>") {
+                    let html_lower = html.trim().to_lowercase();
+                    if html_lower.starts_with("<code>") || html_lower.starts_with("<code ") {
                         builder.push_text_style(self.style.inline_code.clone());
                         continue;
                     }
-                    if html.trim_end().starts_with("</code>") {
+                    if html_lower.starts_with("</code>") {
                         builder.pop_text_style();
+                        continue;
+                    }
+                    if html_lower.starts_with("<b>")
+                        || html_lower.starts_with("<b ")
+                        || html_lower.starts_with("<strong>")
+                        || html_lower.starts_with("<strong ")
+                    {
+                        builder.push_text_style(TextStyleRefinement {
+                            font_weight: Some(FontWeight::BOLD),
+                            ..Default::default()
+                        });
+                        continue;
+                    }
+                    if html_lower.starts_with("</b>") || html_lower.starts_with("</strong>") {
+                        builder.pop_text_style();
+                        continue;
+                    }
+                    if html_lower.starts_with("<i>")
+                        || html_lower.starts_with("<i ")
+                        || html_lower.starts_with("<em>")
+                        || html_lower.starts_with("<em ")
+                    {
+                        builder.push_text_style(TextStyleRefinement {
+                            font_style: Some(FontStyle::Italic),
+                            ..Default::default()
+                        });
+                        continue;
+                    }
+                    if html_lower.starts_with("</i>") || html_lower.starts_with("</em>") {
+                        builder.pop_text_style();
+                        continue;
+                    }
+                    if html_lower.starts_with("<del>")
+                        || html_lower.starts_with("<del ")
+                        || html_lower.starts_with("<s>")
+                        || html_lower.starts_with("<s ")
+                    {
+                        builder.push_text_style(TextStyleRefinement {
+                            strikethrough: Some(StrikethroughStyle {
+                                thickness: px(1.),
+                                color: None,
+                            }),
+                            ..Default::default()
+                        });
+                        continue;
+                    }
+                    if html_lower.starts_with("</del>") || html_lower.starts_with("</s>") {
+                        builder.pop_text_style();
+                        continue;
+                    }
+                    if html_lower.starts_with("<a ") {
+                        if let Some(url) = extract_html_attribute(html, "href") {
+                            let url_string: SharedString = url.to_string().into();
+                            builder.push_link(url_string.clone(), range.clone());
+                            let style = self
+                                .style
+                                .link_callback
+                                .as_ref()
+                                .and_then(|callback| callback(&url_string, cx))
+                                .unwrap_or_else(|| self.style.link.clone());
+                            builder.push_text_style(style);
+                            continue;
+                        }
+                    }
+                    if html_lower.starts_with("</a>") {
+                        builder.pop_text_style();
+                        continue;
+                    }
+                    if html_lower.starts_with("<br")
+                        && (html_lower.ends_with(">")
+                            || html_lower.ends_with("/>")
+                            || html_lower.ends_with("/ >"))
+                    {
+                        builder.push_text("\n", range.clone());
+                        continue;
+                    }
+                    if html_lower.starts_with("<img ") || html_lower.starts_with("<img/>") {
+                        let alt = extract_html_attribute(html, "alt");
+                        let src = extract_html_attribute(html, "src");
+                        let display_text =
+                            alt.filter(|a| !a.is_empty()).unwrap_or_else(|| "[image]");
+                        if let Some(url) = src {
+                            let url_string: SharedString = url.to_string().into();
+                            builder.push_link(url_string.clone(), range.clone());
+                            let style = self
+                                .style
+                                .link_callback
+                                .as_ref()
+                                .and_then(|callback| callback(&url_string, cx))
+                                .unwrap_or_else(|| self.style.link.clone());
+                            builder.push_text_style(style);
+                            builder.push_text(display_text, range.clone());
+                            builder.pop_text_style();
+                        } else {
+                            builder.push_text(display_text, range.clone());
+                        }
                         continue;
                     }
                     builder.push_text(&parsed_markdown.source[range.clone()], range.clone());
@@ -1517,6 +1703,10 @@ impl Element for MarkdownElement {
         } else {
             self.markdown
                 .update(cx, |markdown, _| markdown.clear_code_block_scroll_handles());
+        }
+        if builder.details_block.is_some() {
+            builder.details_block = None;
+            builder.pop_div();
         }
         let mut rendered_markdown = builder.build();
         let child_layout_id = rendered_markdown.element.request_layout(window, cx);
@@ -1755,6 +1945,13 @@ struct MarkdownElementBuilder {
     list_stack: Vec<ListStackEntry>,
     table: TableState,
     syntax_theme: Arc<SyntaxTheme>,
+    details_block: Option<DetailsBlockState>,
+}
+
+struct DetailsBlockState {
+    #[allow(dead_code)]
+    source_start: usize,
+    is_expanded: bool,
 }
 
 #[derive(Default)]
@@ -1791,6 +1988,7 @@ impl MarkdownElementBuilder {
             list_stack: Vec::new(),
             table: TableState::default(),
             syntax_theme,
+            details_block: None,
         }
     }
 
@@ -1972,8 +2170,10 @@ impl MarkdownElementBuilder {
     }
 
     fn build(mut self) -> RenderedMarkdown {
-        debug_assert_eq!(self.div_stack.len(), 1);
         self.flush_text();
+        while self.div_stack.len() > 1 {
+            self.pop_div();
+        }
         RenderedMarkdown {
             element: self.div_stack.pop().unwrap().into_any_element(),
             text: RenderedText {
@@ -2252,6 +2452,64 @@ impl RenderedText {
         self.links
             .iter()
             .find(|link| link.source_range.contains(&source_index))
+    }
+}
+
+fn extract_summary_text(html: &str) -> String {
+    let lower = html.to_lowercase();
+    if let Some(start) = lower.find("<summary") {
+        let after_tag_start = &html[start..];
+        if let Some(tag_end) = after_tag_start.find('>') {
+            let after_open = &after_tag_start[tag_end + 1..];
+            if let Some(close) = after_open.to_lowercase().find("</summary") {
+                let content = &after_open[..close];
+                let stripped = strip_html_tags(content);
+                if !stripped.trim().is_empty() {
+                    return stripped.trim().to_string();
+                }
+            }
+        }
+    }
+    "Details".to_string()
+}
+
+fn strip_html_tags(html: &str) -> String {
+    let mut result = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => result.push(ch),
+            _ => {}
+        }
+    }
+    result
+}
+
+fn extract_html_attribute<'a>(html_tag: &'a str, attr_name: &str) -> Option<&'a str> {
+    let lower = html_tag.to_lowercase();
+    let search = format!("{}=", attr_name.to_lowercase());
+    let attr_pos = lower.find(&search)?;
+    let after_attr = &html_tag[attr_pos + search.len()..];
+    let after_attr = after_attr.trim_start();
+    if after_attr.starts_with('"') {
+        let content = &after_attr[1..];
+        let end = content.find('"')?;
+        Some(&content[..end])
+    } else if after_attr.starts_with('\'') {
+        let content = &after_attr[1..];
+        let end = content.find('\'')?;
+        Some(&content[..end])
+    } else {
+        let end = after_attr
+            .find(|c: char| c.is_whitespace() || c == '>')
+            .unwrap_or(after_attr.len());
+        if end > 0 {
+            Some(&after_attr[..end])
+        } else {
+            None
+        }
     }
 }
 

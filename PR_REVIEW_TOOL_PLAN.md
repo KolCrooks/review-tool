@@ -402,17 +402,21 @@ The main work is bridging the existing local comment system to GitHub's API.
 
 ### Phase 2 — PR Detail View + Checkout
 
-- [ ] Create `crates/pr_detail/` crate
-  - [ ] Implement `Item` trait for workspace tab
-  - [ ] Fetch full PR data on open
-  - [ ] Render PR header: title, number, state badge (open/closed/merged), author
-  - [ ] Render PR body as markdown (use `crates/markdown/`)
-  - [ ] Render labels, assignees, reviewers section
-  - [ ] Render CI/check status with pass/fail/pending indicators
-  - [ ] Render file change summary: N files changed, +A -D lines
-  - [ ] Render comment/review timeline
+- [x] Create `crates/pr_detail/` crate
+  - [x] Implement `Item` trait for workspace tab
+  - [x] Fetch full PR data on open (reviews, issue comments, review comments, check runs — concurrent)
+  - [x] Fetch full PR detail (additions/deletions/changed_files) via single-PR endpoint
+  - [x] Render PR header: title, number, state badge (open/closed/merged), draft, review status, author, branch info
+  - [x] Render PR body as markdown (use `crates/markdown/`) with correct UI text sizing
+  - [x] Render labels section
+  - [x] Render reviewers section — deduplicated by user ID, latest review per user, with review state icons
+  - [x] Render CI/check status with pass/fail/pending indicators and summary, in card layout
+  - [x] Render file change summary: N files changed, +A -D lines (from full PR detail endpoint)
+  - [x] Render comment/review timeline — each comment in its own card with avatar, timestamp, border, surface background
+  - [x] GitHub emoji shortcode replacement (`:warning:` → ⚠️, etc.) via `emojis` crate for PR body and comments
+  - [x] Tab shows PR icon + `#number title`, tooltip shows full PR info
   - [ ] "Review this PR" button
-  - [ ] Register as openable item in workspace
+  - [x] Register as openable item in workspace (init in main.rs, click-to-open from PR panel)
 - [ ] Create `crates/review_session/` crate
   - [ ] `ReviewSession` entity (global state for active review)
   - [ ] Store PR metadata, comments, diff mode, tour state
@@ -523,3 +527,9 @@ The main work is bridging the existing local comment system to GitHub's API.
 - [ ] Tests for PR panel
 - [ ] Tests for review session lifecycle
 - [ ] Tests for comment sync
+- [x] Markdown HTML rendering: `<b>`, `<strong>`, `<i>`, `<em>`, `<del>`, `<s>`, `<a href>`, `<br>`, `<img>` inline tags
+- [x] Markdown HTML block rendering: strip tags from block-level HTML for readable text
+- [x] Markdown `<details>/<summary>` collapsible blocks with interactive disclosure triangle and toggle state
+- [x] Markdown `<img>` tags rendered as clickable alt-text links to image URL
+- [x] Markdown heading bold styling via `style.heading` on `MarkdownStyle`
+- [x] Generalized `extract_html_attribute(tag, attr)` helper for HTML attribute parsing

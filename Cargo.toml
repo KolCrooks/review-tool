@@ -85,6 +85,7 @@ members = [
     "crates/paths",
     "crates/picker",
     "crates/platform_title_bar",
+    "crates/pr_detail",
     "crates/pr_panel",
     "crates/prettier",
     "crates/project",
@@ -264,6 +265,7 @@ panel = { path = "crates/panel" }
 paths = { path = "crates/paths" }
 perf = { path = "tooling/perf" }
 picker = { path = "crates/picker" }
+pr_detail = { path = "crates/pr_detail" }
 pr_panel = { path = "crates/pr_panel" }
 prettier = { path = "crates/prettier" }
 settings_profile_selector = { path = "crates/settings_profile_selector" }

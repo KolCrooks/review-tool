@@ -5,6 +5,7 @@ use chrono::Utc;
 use db::kvp::KeyValueStore;
 use fs::Fs;
 use github_api::{GitHubApiClient, PullRequest, RepoInfo, ReviewStatusSummary};
+use pr_detail::PrDetailView;
 use gpui::{
     actions, px, Action, App, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
     Focusable, IntoElement, Pixels, Render, SharedString, Styled, Task, WeakEntity, Window,
@@ -386,6 +387,34 @@ impl PrPanel {
         }
     }
 
+    fn open_pr_detail(
+        &self,
+        pr_number: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pr_status) = self
+            .pull_requests
+            .iter()
+            .find(|pr| pr.pull_request.number == pr_number)
+        else {
+            return;
+        };
+
+        let Some(repo_info) = self.repo_info.clone() else {
+            return;
+        };
+
+        PrDetailView::open(
+            pr_status.pull_request.clone(),
+            repo_info,
+            self.github_client.clone(),
+            self.workspace.clone(),
+            window,
+            cx,
+        );
+    }
+
     fn render_pr_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let filtered = self.filtered_pull_requests();
 
@@ -449,6 +478,7 @@ impl PrPanel {
             .on_click(cx.listener(move |this, _event, window, cx| {
                 this.selected_index = Some(index);
                 this.fetch_reviews_for_pr(pr_number, window, cx);
+                this.open_pr_detail(pr_number, window, cx);
                 cx.notify();
             }))
             .child(
