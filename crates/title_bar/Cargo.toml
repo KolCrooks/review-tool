@@ -36,6 +36,7 @@ git_ui.workspace = true
 gpui = { workspace = true, features = ["screen-capture"] }
 icons.workspace = true
 notifications.workspace = true
+pr_detail.workspace = true
 project.workspace = true
 recent_projects.workspace = true
 rpc.workspace = true

@@ -217,6 +217,7 @@ impl Render for TitleBar {
                                 )
                         })
                 })
+                .children(self.render_pr_review_indicator(cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .into_any_element(),
         );
@@ -558,6 +559,32 @@ impl TitleBar {
         } else {
             Some(button.into_any_element())
         }
+    }
+
+    fn render_pr_review_indicator(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let review = pr_detail::ActiveReview::get(cx)?;
+        let label = format!("Reviewing PR #{}", review.pr_number);
+
+        Some(
+            ButtonLike::new("pr-review-indicator")
+                .style(ButtonStyle::Tinted(TintColor::Accent))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Icon::new(IconName::PullRequest)
+                                .size(IconSize::Small)
+                                .color(Color::Accent),
+                        )
+                        .child(
+                            Label::new(label)
+                                .size(LabelSize::Small)
+                                .color(Color::Accent),
+                        ),
+                )
+                .tooltip(Tooltip::text("A PR review is active"))
+                .into_any_element(),
+        )
     }
 
     pub fn render_project_host(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

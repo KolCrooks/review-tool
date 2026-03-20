@@ -23,6 +23,23 @@ use workspace::{Item, Workspace};
 
 actions!(pr_detail, [OpenPrDetail]);
 
+/// Global state tracking the currently active PR review.
+/// Set when a PR is checked out for review, cleared when review ends.
+/// Title bar and other UI components can read this to show review status.
+pub struct ActiveReview {
+    pub pr_number: u64,
+    pub pr_title: String,
+    pub repo_name: String,
+}
+
+impl gpui::Global for ActiveReview {}
+
+impl ActiveReview {
+    pub fn get(cx: &App) -> Option<&Self> {
+        cx.try_global::<Self>()
+    }
+}
+
 pub fn init(_cx: &mut App) {}
 
 pub struct PrDetailView {
@@ -788,6 +805,13 @@ impl PrDetailView {
 
             this.update(cx, |view, cx| {
                 view.checkout_state = CheckoutState::ReviewActive;
+
+                cx.set_global(ActiveReview {
+                    pr_number: view.pull_request.number,
+                    pr_title: view.pull_request.title.clone(),
+                    repo_name: format!("{}/{}", view.repo_info.owner, view.repo_info.repo),
+                });
+
                 cx.notify();
             })
             .ok();

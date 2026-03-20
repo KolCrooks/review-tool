@@ -12069,6 +12069,7 @@ dependencies = [
  "icons",
  "notifications",
  "platform_title_bar",
+ "pr_detail",
  "project",
  "recent_projects",
  "release_channel",
