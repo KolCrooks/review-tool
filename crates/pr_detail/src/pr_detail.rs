@@ -748,14 +748,30 @@ impl PrDetailView {
             )
     }
 
+    fn effective_checkout_state(&self, cx: &App) -> &CheckoutState {
+        // If this view thinks it's ReviewActive but the global says a different PR
+        // is being reviewed (or no review is active), reset to Idle visually.
+        if matches!(self.checkout_state, CheckoutState::ReviewActive) {
+            let dominated = match ActiveReview::get(cx) {
+                Some(review) => review.pr_number != self.pull_request.number,
+                None => true,
+            };
+            if dominated {
+                return &CheckoutState::Idle;
+            }
+        }
+        &self.checkout_state
+    }
+
     fn render_review_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.effective_checkout_state(cx);
         let is_busy = matches!(
-            self.checkout_state,
+            state,
             CheckoutState::Fetching | CheckoutState::CheckingOut
         );
-        let is_active = matches!(self.checkout_state, CheckoutState::ReviewActive);
+        let is_active = matches!(state, CheckoutState::ReviewActive);
 
-        let button_label = match &self.checkout_state {
+        let button_label = match state {
             CheckoutState::Idle => "Review this PR",
             CheckoutState::Fetching => "Fetching…",
             CheckoutState::CheckingOut => "Checking out…",
@@ -763,7 +779,7 @@ impl PrDetailView {
             CheckoutState::Error(_) => "Retry Review",
         };
 
-        let error_element = if let CheckoutState::Error(message) = &self.checkout_state {
+        let error_element = if let CheckoutState::Error(message) = state {
             Some(
                 Label::new(message.clone())
                     .size(LabelSize::XSmall)
@@ -799,6 +815,13 @@ impl PrDetailView {
     }
 
     fn start_checkout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // End any existing review for a different PR first
+        if let Some(existing) = ActiveReview::get(cx) {
+            if existing.pr_number != self.pull_request.number {
+                end_review(window, cx);
+            }
+        }
+
         let pr_number = self.pull_request.number;
         let head_ref = self.pull_request.head.ref_name.clone();
 
