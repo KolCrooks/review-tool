@@ -8,7 +8,8 @@ use github_api::{GitHubApiClient, PullRequest, RepoInfo, ReviewStatusSummary};
 use pr_detail::PrDetailView;
 use gpui::{
     actions, px, Action, App, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, IntoElement, Pixels, Render, SharedString, Styled, Task, WeakEntity, Window,
+    Focusable, IntoElement, KeyDownEvent, Pixels, Render, SharedString, Styled, Task,
+    WeakEntity, Window,
 };
 use pr_panel_settings::PrPanelSettings;
 use project::Project;
@@ -525,34 +526,109 @@ impl PrPanel {
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pr_count = self.pull_requests.len();
 
-        h_flex()
-            .px_2()
-            .py_1()
-            .justify_between()
+        let sort_label = match self.sort {
+            PrSort::Newest => "Newest",
+            PrSort::Oldest => "Oldest",
+            PrSort::RecentlyUpdated => "Updated",
+        };
+
+        v_flex()
+            .gap_0p5()
             .child(
                 h_flex()
+                    .px_2()
+                    .py_1()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Icon::new(IconName::PullRequest)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                Label::new(format!("PRs ({})", pr_count))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Default),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .child(
+                                ui::IconButton::new("cycle-sort", IconName::ArrowDown)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text(format!("Sort: {} (click to change)", sort_label)))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.sort = match this.sort {
+                                            PrSort::RecentlyUpdated => PrSort::Newest,
+                                            PrSort::Newest => PrSort::Oldest,
+                                            PrSort::Oldest => PrSort::RecentlyUpdated,
+                                        };
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                ui::IconButton::new("refresh", IconName::ArrowCircle)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("Refresh"))
+                                    .on_click(cx.listener(|this, _event, window, cx| {
+                                        this.fetch_pull_requests(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(self.render_search_bar(cx))
+    }
+
+    fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_query = !self.search_query.is_empty();
+
+        h_flex()
+            .px_2()
+            .pb_1()
+            .gap_1()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().colors().border)
+                    .bg(cx.theme().colors().editor_background)
                     .gap_1()
                     .child(
-                        Icon::new(IconName::PullRequest)
+                        Icon::new(IconName::MagnifyingGlass)
                             .size(IconSize::Small)
                             .color(Color::Muted),
                     )
                     .child(
-                        Label::new(format!("PRs ({})", pr_count))
-                            .size(LabelSize::Small)
-                            .color(Color::Default),
+                        Label::new(if has_query {
+                            self.search_query.clone()
+                        } else {
+                            "Filter PRs…".into()
+                        })
+                        .size(LabelSize::Small)
+                        .color(if has_query {
+                            Color::Default
+                        } else {
+                            Color::Muted
+                        }),
                     ),
             )
-            .child(
-                h_flex().gap_0p5().child(
-                    ui::IconButton::new("refresh", IconName::ArrowCircle)
-                        .icon_size(IconSize::Small)
-                        .tooltip(Tooltip::text("Refresh"))
-                        .on_click(cx.listener(|this, _event, window, cx| {
-                            this.fetch_pull_requests(window, cx);
+            .when(has_query, |el| {
+                el.child(
+                    ui::IconButton::new("clear-search", IconName::Close)
+                        .icon_size(IconSize::XSmall)
+                        .tooltip(Tooltip::text("Clear search"))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.search_query.clear();
+                            cx.notify();
                         })),
-                ),
-            )
+                )
+            })
     }
 
     fn render_loading(&self) -> impl IntoElement {
@@ -706,6 +782,51 @@ impl Render for PrPanel {
             .id("pr-panel")
             .key_context("PrPanel")
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let keystroke = &event.keystroke;
+                if keystroke.key == "up" {
+                    let count = this.filtered_pull_requests().len();
+                    if count > 0 {
+                        let current = this.selected_index.unwrap_or(0);
+                        this.selected_index =
+                            Some(if current > 0 { current - 1 } else { count - 1 });
+                        cx.notify();
+                    }
+                } else if keystroke.key == "down" {
+                    let count = this.filtered_pull_requests().len();
+                    if count > 0 {
+                        let current = this.selected_index.unwrap_or(0);
+                        this.selected_index = Some((current + 1) % count);
+                        cx.notify();
+                    }
+                } else if keystroke.key == "enter" {
+                    if let Some(index) = this.selected_index {
+                        let filtered = this.filtered_pull_requests();
+                        if let Some(pr_status) = filtered.get(index) {
+                            let pr_number = pr_status.pull_request.number;
+                            this.fetch_reviews_for_pr(pr_number, window, cx);
+                            this.open_pr_detail(pr_number, window, cx);
+                        }
+                    }
+                } else if keystroke.key == "backspace"
+                    && !keystroke.modifiers.platform
+                    && !keystroke.modifiers.control
+                {
+                    this.search_query.pop();
+                    cx.notify();
+                } else if keystroke.key == "escape" && !this.search_query.is_empty() {
+                    this.search_query.clear();
+                    cx.notify();
+                } else if let Some(key_char) = &keystroke.key_char {
+                    if !keystroke.modifiers.platform
+                        && !keystroke.modifiers.control
+                        && !keystroke.modifiers.alt
+                    {
+                        this.search_query.push_str(key_char);
+                        cx.notify();
+                    }
+                }
+            }))
             .flex()
             .flex_col()
             .size_full()

@@ -415,22 +415,22 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [x] Render comment/review timeline — each comment in its own card with avatar, timestamp, border, surface background
   - [x] GitHub emoji shortcode replacement (`:warning:` → ⚠️, etc.) via `emojis` crate for PR body and comments
   - [x] Tab shows PR icon + `#number title`, tooltip shows full PR info
-  - [ ] "Review this PR" button
+  - [x] "Review this PR" button
   - [x] Register as openable item in workspace (init in main.rs, click-to-open from PR panel)
 - [ ] Create `crates/review_session/` crate
-  - [ ] `ReviewSession` entity (global state for active review)
-  - [ ] Store PR metadata, comments, diff mode, tour state
+  - [x] `ActiveReview` global state (lightweight — tracks PR number, title, repo name)
+  - [ ] Full `ReviewSession` entity with comments, diff mode, tour state
   - [ ] Emit events on session start/end/update
   - [ ] "End Review" action to tear down session
-- [ ] Implement checkout flow
+- [x] Implement checkout flow (basic)
   - [ ] Detect VCS tool (jj vs git) from environment
   - [ ] jj path: `jj git fetch` + `jj new {bookmark}`
-  - [ ] git path: `git fetch origin pull/{n}/head:pr-{n}` + `git checkout pr-{n}`
-  - [ ] Show progress indicator during fetch/checkout
-  - [ ] Handle errors (dirty worktree, conflicts, network)
-  - [ ] After checkout: refresh worktree, create ReviewSession
-  - [ ] Open `ProjectDiff` with `DiffType::MergeBase` comparing base..head
-  - [ ] Show "Reviewing PR #N" in title bar
+  - [x] git path: `git fetch origin pull/{n}/head:pr-{n}` + `git checkout pr-{n}`
+  - [x] Show progress indicator during fetch/checkout (button label changes)
+  - [ ] Handle errors (dirty worktree, conflicts)
+  - [x] Error display for network/fetch/checkout failures
+  - [x] After checkout: open `ProjectDiff` via `BranchDiff` action
+  - [x] Show "Reviewing PR #N" in title bar (via `ActiveReview` global)
   - [ ] Open AI Tour panel (once Feature 4 exists)
 
 ### Phase 3 — Inline Comments (Read Path)
