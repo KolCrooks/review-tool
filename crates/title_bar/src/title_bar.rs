@@ -566,23 +566,39 @@ impl TitleBar {
         let label = format!("Reviewing PR #{}", review.pr_number);
 
         Some(
-            ButtonLike::new("pr-review-indicator")
-                .style(ButtonStyle::Tinted(TintColor::Accent))
+            h_flex()
+                .gap_0p5()
                 .child(
-                    h_flex()
-                        .gap_1()
+                    ButtonLike::new("pr-review-indicator")
+                        .style(ButtonStyle::Tinted(TintColor::Accent))
                         .child(
-                            Icon::new(IconName::PullRequest)
-                                .size(IconSize::Small)
-                                .color(Color::Accent),
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Icon::new(IconName::PullRequest)
+                                        .size(IconSize::Small)
+                                        .color(Color::Accent),
+                                )
+                                .child(
+                                    Label::new(label)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Accent),
+                                ),
                         )
-                        .child(
-                            Label::new(label)
-                                .size(LabelSize::Small)
-                                .color(Color::Accent),
-                        ),
+                        .tooltip(Tooltip::text("A PR review is active")),
                 )
-                .tooltip(Tooltip::text("A PR review is active"))
+                .child(
+                    ui::IconButton::new("end-review", IconName::Close)
+                        .icon_size(IconSize::XSmall)
+                        .icon_color(Color::Accent)
+                        .tooltip(Tooltip::text("End review and switch back to previous branch"))
+                        .on_click(|_event, window, cx| {
+                            window.dispatch_action(
+                                pr_detail::EndReview.boxed_clone(),
+                                cx,
+                            );
+                        }),
+                )
                 .into_any_element(),
         )
     }

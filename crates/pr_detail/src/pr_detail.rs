@@ -21,7 +21,7 @@ use util::ResultExt;
 use workspace::item::ItemEvent;
 use workspace::{Item, Workspace};
 
-actions!(pr_detail, [OpenPrDetail]);
+actions!(pr_detail, [OpenPrDetail, EndReview]);
 
 /// Global state tracking the currently active PR review.
 /// Set when a PR is checked out for review, cleared when review ends.
@@ -30,6 +30,8 @@ pub struct ActiveReview {
     pub pr_number: u64,
     pub pr_title: String,
     pub repo_name: String,
+    pub previous_branch: Option<String>,
+    pub working_dir: Arc<Path>,
 }
 
 impl gpui::Global for ActiveReview {}
@@ -38,9 +40,50 @@ impl ActiveReview {
     pub fn get(cx: &App) -> Option<&Self> {
         cx.try_global::<Self>()
     }
+
+    pub fn is_active(cx: &App) -> bool {
+        cx.try_global::<Self>().is_some()
+    }
 }
 
-pub fn init(_cx: &mut App) {}
+pub fn init(cx: &mut App) {
+    cx.observe_new(|workspace: &mut Workspace, _, _| {
+        workspace.register_action(|_workspace, _: &EndReview, window, cx| {
+            end_review(window, cx);
+        });
+    })
+    .detach();
+}
+
+fn end_review(window: &mut Window, cx: &mut App) {
+    let Some(review) = cx.try_global::<ActiveReview>() else {
+        return;
+    };
+    let previous_branch = review.previous_branch.clone();
+    let working_dir = review.working_dir.clone();
+
+    cx.remove_global::<ActiveReview>();
+
+    if let Some(branch) = previous_branch {
+        window
+            .spawn(cx, {
+                async move |_cx| {
+                    let output = util::command::Command::new("git")
+                        .arg("checkout")
+                        .arg(&branch)
+                        .current_dir(&*working_dir)
+                        .output()
+                        .await;
+
+                    if let Err(error) = output {
+                        log::error!("Failed to switch back to {}: {}", branch, error);
+                    }
+                    anyhow::Ok(())
+                }
+            })
+            .detach();
+    }
+}
 
 pub struct PrDetailView {
     pull_request: PullRequest,
@@ -781,6 +824,8 @@ impl PrDetailView {
                 return;
             }
 
+            let previous_branch = get_current_branch(&working_dir).await.ok();
+
             let fetch_result = fetch_pr_branch(&working_dir, pr_number, &head_ref).await;
 
             if let Err(error) = fetch_result {
@@ -819,6 +864,8 @@ impl PrDetailView {
                     pr_number: view.pull_request.number,
                     pr_title: view.pull_request.title.clone(),
                     repo_name: format!("{}/{}", view.repo_info.owner, view.repo_info.repo),
+                    previous_branch: previous_branch.clone(),
+                    working_dir: working_dir.clone(),
                 });
 
                 cx.notify();
@@ -845,6 +892,23 @@ impl PrDetailView {
         let worktree = project.visible_worktrees(cx).next()?;
         Some(worktree.read(cx).abs_path())
     }
+}
+
+async fn get_current_branch(working_dir: &Path) -> anyhow::Result<String> {
+    let output = util::command::Command::new("git")
+        .arg("rev-parse")
+        .arg("--abbrev-ref")
+        .arg("HEAD")
+        .current_dir(working_dir)
+        .output()
+        .await
+        .context("Failed to get current branch")?;
+
+    if !output.status.success() {
+        anyhow::bail!("Could not determine current branch");
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 async fn check_worktree_clean(working_dir: &Path) -> anyhow::Result<()> {
