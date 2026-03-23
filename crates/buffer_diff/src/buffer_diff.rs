@@ -76,6 +76,7 @@ pub enum DiffHunkStatusKind {
     Added,
     Modified,
     Deleted,
+    Renamed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

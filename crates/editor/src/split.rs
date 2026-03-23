@@ -1524,6 +1524,7 @@ impl SplittableEditor {
                     DiffHunkStatusKind::Added => "+",
                     DiffHunkStatusKind::Deleted => "-",
                     DiffHunkStatusKind::Modified => "~",
+                    DiffHunkStatusKind::Renamed => "→",
                 },
                 None => " ",
             };

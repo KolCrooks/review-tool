@@ -562,7 +562,7 @@ impl TitleBar {
     }
 
     fn render_pr_review_indicator(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let review = pr_detail::ActiveReview::get(cx)?;
+        let review = review_session::ActiveReview::get(cx)?;
         let label = format!("Reviewing PR #{}", review.pr_number);
 
         Some(

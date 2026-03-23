@@ -548,8 +548,10 @@
       "cmd-shift-m": "diagnostics::Deploy",
       "cmd-shift-e": "project_panel::ToggleFocus",
       "cmd-shift-b": "outline_panel::ToggleFocus",
-      "ctrl-shift-g": "git_panel::ToggleFocus",
       "ctrl-shift-r": "pr_panel::ToggleFocus",
+      "ctrl-shift-v": "review_status_panel::ToggleFocus",
+      "ctrl-shift-t": "review_tour::ToggleFocus",
+      "cmd-shift-d": "git::ToggleDiffMode",
       "cmd-alt-s": "workspace::SaveAll",
       "cmd-k n": "encoding_selector::Toggle",
       "cmd-k m": "language_selector::Toggle",
@@ -833,6 +835,14 @@
       "alt-up": "git_panel::FocusChanges",
       "shift-escape": "git::ExpandCommitEditor",
       "alt-tab": "git::GenerateCommitMessage",
+    },
+  },
+  {
+    "context": "ReviewTourPanel",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-]": "review_tour::NextStep",
+      "cmd-[": "review_tour::PreviousStep",
     },
   },
   {

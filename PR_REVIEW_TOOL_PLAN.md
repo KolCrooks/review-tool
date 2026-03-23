@@ -401,7 +401,7 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [x] Add settings: `pr_panel.auto_refresh_interval`, `pr_panel.default_width`, `pr_panel.dock`, `pr_panel.button`
   - [x] Panel serialization (width persistence via KeyValueStore)
 
-### Phase 2 — PR Detail View + Checkout
+### Phase 2 — PR Detail View + Checkout ✅ DONE (core)
 
 - [x] Create `crates/pr_detail/` crate
   - [x] Implement `Item` trait for workspace tab
@@ -418,15 +418,18 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [x] Tab shows PR icon + `#number title`, tooltip shows full PR info
   - [x] "Review this PR" button
   - [x] Register as openable item in workspace (init in main.rs, click-to-open from PR panel)
-- [ ] Create `crates/review_session/` crate
+- [x] Create `crates/review_session/` crate
   - [x] `ActiveReview` global state (lightweight — tracks PR number, title, repo name)
   - [x] `ActiveReview` tracks previous branch and working dir for restoration
-  - [ ] Full `ReviewSession` entity with comments, diff mode, tour state
+  - [x] `ActiveReview` stores review comments, GitHub client, repo info
+  - [x] `CommentThread` type with thread grouping by `in_reply_to_id`
+  - [x] Helper methods: `comment_threads_for_path`, `commented_file_paths`, `thread_count`
+  - [ ] Full `ReviewSession` entity with diff mode, tour state
   - [ ] Emit events on session start/end/update
   - [x] `EndReview` action clears global state and switches back to previous branch
   - [x] Title bar "End Review" button dispatches action
 - [x] Implement checkout flow (basic)
-  - [x] `git fetch origin pull/{n}/head:pr-{n}` + `git checkout pr-{n}`
+  - [x] `git fetch origin pull/{n}/head:pr-{n} <base_ref>` + `git checkout pr-{n}` (fetches both PR head and base branch in one round-trip)
   - [x] Show progress indicator during fetch/checkout (button label changes)
   - [x] Pre-checkout dirty worktree check with clear error message
   - [x] Force-update refspec (+prefix) for re-fetching force-pushed PRs
@@ -436,79 +439,166 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [x] Show "Reviewing PR #N" in title bar (via `ActiveReview` global)
   - [ ] Open AI Tour panel (once Feature 4 exists)
 
-### Phase 3 — Inline Comments (Read Path)
+### Phase 3 — Inline Comments (Read Path) ✅ DONE (core)
 
-- [ ] Extend `crates/editor/` for GitHub comment display
-  - [ ] Map GitHub comment `(path, line, side)` to buffer `Anchor` positions
-  - [ ] Create `GitHubCommentBlock` rendering: avatar, author, timestamp, markdown body
-  - [ ] Insert as `CustomBlock` via `BlockMap` with `BlockPlacement::Below`
-  - [ ] Thread support: nest replies under parent comment
+- [x] Fetch review comments from GitHub during PR checkout
+  - [x] Background fetch via `cx.background_spawn()` to avoid blocking UI
+  - [x] Review session set up immediately with empty comments; comments injected when ready
+  - [x] `ProjectDiff` observes `ActiveReview` global changes to pick up late-arriving comments
+- [x] Create `crates/git_ui/src/inline_comments.rs` for GitHub comment display
+  - [x] Map GitHub comment `(path, line)` to buffer `Anchor` positions via multi-buffer excerpt lookup
+  - [x] Create comment thread rendering: avatar, author, timestamp, body text
+  - [x] Insert as `CustomBlock` via `BlockMap` with `BlockPlacement::Below`
+  - [x] Thread support: nest replies under root comment with indented separator
+  - [x] Outdated comment detection and visual indicator (auto-collapsed on load)
+  - [x] Style: surface background, border, rounded, distinct from code
+  - [x] Two-phase collect/insert API to avoid borrow conflicts with editor
+  - [x] Automatic refresh: re-inject comments after each diff refresh
+  - [x] Deferred injection via `cx.defer()` to avoid stale-anchor panics during excerpt rebuilds
+- [x] Extend inline comment display
   - [ ] Distinguish resolved vs unresolved comment threads
   - [ ] "Resolve" / "Unresolve" button on threads
-  - [ ] Style: visually distinct from code (background color, border)
-  - [ ] Collapse/expand individual threads
+  - [x] Collapse/expand individual threads (clickable header with disclosure triangle)
   - [ ] Comment count indicator in file tab or gutter
+  - [x] Render comment body as markdown (using `MarkdownElement` with `Entity<Markdown>` per comment)
+  - [x] GitHub emoji shortcode replacement (`:warning:` → ⚠️) via `emojis` crate
 
-### Phase 4 — Semantic Diff (sem)
+### Phase 4 — Semantic Diff (sem) ✅ DONE (core)
 
-- [ ] Create `crates/sem_diff/` crate
-  - [ ] Add `sem-core` as dependency (or shell out to `sem` CLI as fallback)
-  - [ ] `SemDiffProvider` API: takes base + head content/refs → `SemDiffResult`
-  - [ ] `SemEntityChange` type: name, kind, status, file path, ranges, similarity
-  - [ ] Compute semantic diff for all changed files in a PR
-  - [ ] Cache results per review session
-- [ ] Integrate into diff views
-  - [ ] Add `DiffMode` toggle button to `ProjectDiff` toolbar
+- [x] Create `crates/sem_diff/` crate
+  - [x] Vendored `sem-core` v0.3.12 at `vendor/sem-core/` with upstreamable `git` feature flag (made `git2` optional to avoid `links` conflict with Zed's own `git2`)
+  - [x] Added `start_line`/`end_line` fields to `SemanticChange` in vendored sem-core (upstreamable)
+  - [x] `compute_diff()` API: takes `&[FileChange]` → `SemDiffResult`
+  - [x] `SemEntityChange` type: name, kind, status, file path, start/end lines, structural_change flag
+  - [x] Convenience builders: `file_change_modified()`, `file_change_added()`, `file_change_deleted()`
+  - [x] Re-exports `FileChange` and `FileStatus` from sem-core
+  - [x] `summary()` for short status counts; `grouped_changes()` for breakdown by status + kind
+  - [x] Compute semantic diff for all changed files in a PR (via `git merge-base` + `git diff --name-status` + `git show`)
+  - [x] Uses merge-base comparison (not raw ref diff) to match the diff view's scope
+  - [x] Cache results per review session (stored on `ProjectDiff.sem_diff_result`)
+  - [x] Runs on background thread; triggered on-demand when user toggles to Semantic mode
+- [x] Integrate into diff views
+  - [x] Add `DiffMode` toggle button to `BranchDiffToolbar` (only shown during active review)
+  - [x] Toggle button shows "Git Diff" / "Semantic Diff" with accent tint when semantic is active
+  - [x] "Computing..." indicator while semantic diff runs in background
+  - [x] Entity summary label in toolbar (e.g., "6 added, 11 modified, 4 deleted")
+  - [x] Clickable summary opens dropdown with colored grouped breakdown by status and entity kind
+  - [x] Keyboard shortcut: `cmd-shift-d` (macOS), `ctrl-alt-d` (Linux)
+  - [x] Entity header blocks: `fn name (Status)` with color-coded icons (green/yellow/red/blue)
+  - [x] Entity headers inserted as `CustomBlock` above file excerpts in multibuffer (deferred via `cx.defer_in` to avoid stale-anchor panics)
+  - [x] `DiffHunkStatusKind::Renamed` added to diff renderer — renamed/moved entity lines render with `version_control_renamed` (yellow) color
+  - [x] `Editor.semantic_renamed_rows` set populated from sem diff entity line ranges; renderer overrides hunk status for matching rows
+  - [x] Wired through all rendering paths: `element.rs` (4 match sites), `split.rs`, test helpers
   - [ ] Add toggle to individual file diff view headers
-  - [ ] Keyboard shortcut for toggle
   - [ ] Semantic mode rendering: group by entity, collapsible sections
-  - [ ] Entity header blocks: `fn name (Status)` with color coding
   - [ ] Filter cosmetic-only changes in semantic mode
   - [ ] Settings: `review_tool.default_diff_mode`
 
-### Phase 5 — AI Tour Panel
+### Phase 5 — AI Tour Panel ✅ DONE (core)
 
-- [ ] Create `crates/review_llm/` crate
-  - [ ] Minimal LLM client: single-provider HTTP calls
-  - [ ] Support Anthropic Claude and OpenAI APIs
-  - [ ] Streaming response support
+- [x] Create `crates/review_llm/` crate
+  - [x] Minimal LLM client: single-provider HTTP calls (Anthropic Claude Messages API)
+  - [x] Tour prompt builder from PR metadata + sem diff entities
+  - [x] JSON response parsing with markdown fence stripping
+  - [x] Auth via `ANTHROPIC_API_KEY` environment variable
+  - [x] Unit tests (5 tests: JSON extraction, prompt building, step parsing)
+  - [ ] Support OpenAI API as alternative provider
+  - [ ] Streaming response support (currently waits for full response)
   - [ ] Settings: `review_tool.llm_provider`, `review_tool.api_key`, `review_tool.model`
-- [ ] Create `crates/review_tour/` crate
-  - [ ] Implement `Panel` trait (position: Right, priority: 2)
-  - [ ] On review session start:
-    - [ ] Compute sem diff (from Phase 4)
-    - [ ] Build prompt with sem output + file context
-    - [ ] Stream LLM response → parse into `TourStep` list
-  - [ ] Tour step UI: numbered list with title + explanation
-  - [ ] Click step → navigate editor to file/range + highlight
-  - [ ] "Next" / "Previous" navigation buttons
-  - [ ] Keyboard shortcuts for step navigation
-  - [ ] Markdown rendering for explanations
-  - [ ] Loading/streaming state while generating
-  - [ ] "Regenerate Tour" button
-  - [ ] Error state if LLM call fails (missing API key, etc.)
-  - [ ] Register panel in initialization
+- [x] Create `crates/review_tour/` crate
+  - [x] Implement `Panel` trait (position: Right, priority: 2)
+  - [x] Implement `PanelHeader` trait
+  - [x] On review session start:
+    - [x] Compute sem diff independently via git commands on background thread
+    - [x] Build prompt with sem output + PR title
+    - [x] Send to Anthropic API → parse into `TourStep` list
+  - [x] Tour step UI: numbered list with step number badge, title, file path
+  - [x] Click step → navigate editor to file at line via `open_abs_path` + `go_to_singleton_buffer_point`
+  - [x] "Next" / "Previous" navigation buttons with arrow icons
+  - [x] Keyboard shortcuts: `cmd-]`/`cmd-[` (macOS), `ctrl-]`/`ctrl-[` (Linux) in panel context
+  - [x] `ctrl-shift-t` to toggle panel focus (macOS + Linux)
+  - [x] Markdown rendering for current step's explanation via `MarkdownElement`
+  - [x] Loading states: "Computing semantic diff..." and "Generating tour..."
+  - [x] "Regenerate Tour" button
+  - [x] Error state with retry button if LLM call fails
+  - [x] "API Key Required" state when ANTHROPIC_API_KEY not set
+  - [x] Panel icon (`Sparkle`) only appears during active review
+  - [x] Icon label shows step progress (e.g., "3/7") or "..." while generating
+  - [x] Register panel in `zed.rs::initialize_panels()` and `main.rs` init
+  - [x] Observes `ActiveReview` global: generates tour on review start, clears on end
 
-### Phase 6 — Inline Comments (Write Path)
+### Phase 6 — Inline Comments (Write Path) ✅ DONE (core)
 
-- [ ] Extend inline comment system for posting to GitHub
-  - [ ] "Add Comment" button on diff hunks in review mode
-  - [ ] Inline editor overlay for typing comments (extend existing `DiffReviewOverlay`)
-  - [ ] On submit: POST to GitHub API with correct `path`, `line`, `commit_id`, `side`
-  - [ ] Optimistic local rendering before API confirmation
-  - [ ] Error handling: retry on failure, show error inline
-  - [ ] "Start Review" workflow: batch comments into a pending review
-  - [ ] "Submit Review" action: approve / request changes / comment with all pending comments
-  - [ ] "Reply" button on existing comment threads
+- [x] Enable review comment gutter button for PR reviews
+  - [x] Removed `DiffReviewFeatureFlag` gate (was disabled for all users)
+  - [x] Removed `DisableAiSettings` AI-disabled check (irrelevant for PR review comments)
+  - [x] Review comment plus-icon now appears on gutter hover whenever `show_diff_review_button` is set
+- [x] Extend inline comment system for posting to GitHub
+  - [x] "Add Comment" via existing `DiffReviewOverlay` (local comments stored per-hunk)
+  - [x] "Reply" button on existing comment threads (inline editor within block)
+  - [x] Reply POST to GitHub API with `in_reply_to` for thread replies
+  - [x] `CreateReviewComment` extended with `in_reply_to` field + `skip_serializing_if` for optional fields
+  - [x] Optimistic local rendering: reply editor cleared immediately, ActiveReview updated on API response
+  - [x] "Submit Review" toolbar button: batch-submits all local review comments to GitHub as a PR review
+  - [x] `SubmitReviewToGitHub` action converts stored comments to GitHub format (path, line, commit_id, side)
+  - [x] `ActiveReview.head_sha` tracks commit SHA for comment positioning
+  - [x] Error handling: toast notifications on submit success/failure
   - [ ] Edit/delete own comments
-  - [ ] Sync indicator: show when comments are being submitted
+  - [x] Sync indicator: "Submitting..." state on button, disabled during submission, prevents double-submit
+  - [x] "Approve" / "Request Changes" review verdict options with split-button dropdown and tinted styling
+
+### Phase 6.5 — Review Status Panel ✅ DONE
+
+- [x] Create `crates/git_ui/src/review_status_panel.rs`
+  - [x] Implement `Panel` trait (position follows GitPanel settings, priority 3)
+  - [x] Panel icon (`ListTodo`) only appears during active review (`ActiveReview` global)
+  - [x] Dedicated `WeakEntity<ProjectDiff>` binding — panel stores a direct reference to the review's diff view
+  - [x] Auto-binds to the merge-base `ProjectDiff` via `try_bind_project_diff()`, subscribes with `cx.observe()` for content updates
+  - [x] Lazy binding on render: if the ProjectDiff was created asynchronously after review start, picks it up on next frame
+  - [x] `ensure_project_diff()`: if no diff view exists when user clicks a file, dispatches `BranchDiff` action to create one
+  - [x] True file tree: trie-based tree built from path components, not flat directory grouping
+  - [x] Single-child directory chain compaction (e.g. `src/cmd/rtcli` collapses into one node via `compact_chain()`)
+  - [x] Depth-based indentation (`TREE_INDENT` = 16px per level)
+  - [x] Directory rows: disclosure triangle, checkbox, folder icon, label, reviewed/total count
+  - [x] Directory checkbox: checks/unchecks all descendant files, folds/unfolds them in the diff
+  - [x] Directory checkbox indeterminate state when partially reviewed
+  - [x] Directories collapse/expand on click
+  - [x] All-reviewed directories rendered at 50% opacity with green count badge
+  - [x] File rows: disclosure triangle (for sem entities), checkbox, file type icon, file name
+  - [x] File type icons via `FileIcons::get_icon()` with `Icon::from_path()`, fallback to `IconName::File`
+  - [x] Clicking a file row navigates to it in the diff (deferred via `cx.defer_in` to avoid editor drag-state panic)
+  - [x] Checkbox wrapped in `.occlude()` div to prevent click propagation to row navigation handler
+  - [x] Checkbox per file: marks file as "reviewed", folds it in ProjectDiff via `fold_buffer`
+  - [x] Unchecking unfolds via `unfold_buffer`
+  - [x] Disclosure triangle per file: expands to show semantic entity changes from `SemDiffResult`
+  - [x] Entity list shows name, kind, and status with color-coded dot (green=added, yellow=modified, red=deleted)
+  - [x] Progress header: "PR #N" label with reviewed/total count and progress bar
+  - [x] Progress bar color: yellow while in progress, green when all reviewed
+  - [x] Reviewed files rendered at 50% opacity
+  - [x] Empty states: "No active review" and "No changed files"
+- [x] Added public accessors on `ProjectDiff`: `multibuffer()`, `sem_diff_result()`, `move_to_path_key()`
+- [x] Registered panel in `git_ui::init()` and `zed.rs::initialize_panels()`
+- [x] Keyboard shortcut: `ctrl+shift+v` (macOS + Linux)
+- [x] Removed `GitPanel` from dock — no longer loaded as a panel, replaced by ReviewStatusPanel
+  - [x] Removed `GitPanel::load()` from `zed.rs::initialize_panels()`
+  - [x] Removed `git_panel::register()` call from `git_ui::init()`
+  - [x] Removed all git-panel-dependent action handlers (fetch, push, pull, stash, stage, commit, clone, etc.)
+  - [x] Removed `RenameBranchModal`, `GitCloneModal`, `render_remote_button`, `remote_button` module from `git_ui.rs`
+  - [x] Stubbed `render_remote_button` to `None` (git_panel.rs still imports it for compilation)
+  - [x] Kept `git_panel.rs` module — `ProjectDiff` depends on `GitPanelAddon`, `GitStatusEntry`, `GitPanelSettings`
+  - [x] Removed `ctrl+shift+g` git panel keybinding from macOS + Linux keymaps
+- [ ] Persist reviewed state across diff refreshes (currently resets on refresh)
+- [ ] Comment count badge per file
+- [ ] Custom tab color/indicator for the review's ProjectDiff tab
 
 ### Phase 7 — Polish
 
 - [x] Keyboard shortcuts (partial)
   - [x] `ctrl+shift+r` → toggle PR panel focus (macOS + Linux keymaps)
-  - [ ] `cmd+]` / `cmd+[` → next/previous tour step
-  - [ ] `cmd+shift+d` → toggle diff mode (git/semantic)
+  - [x] `ctrl+shift+v` → toggle review status panel focus (macOS + Linux keymaps)
+  - [x] `cmd+shift+d` → toggle diff mode (macOS), `ctrl+alt+d` (Linux)
+  - [x] `ctrl+shift+t` → toggle AI tour panel focus (macOS + Linux keymaps)
+  - [x] `cmd+]` / `cmd+[` → next/previous tour step (macOS), `ctrl+]` / `ctrl+[` (Linux)
   - [ ] `cmd+shift+c` → add inline comment at cursor
 - [ ] Settings schema
   - [ ] `review_tool.github_token` (or env var)
@@ -525,6 +615,8 @@ The main work is bridging the existing local comment system to GitHub's API.
 - [ ] Workspace serialization: restore review session on reopen
 - [ ] Error states and empty states throughout
 - [x] Performance: lazy-load review status on click, reduced page size
+- [x] Performance: debounced `ProjectDiff` refresh — at most one refresh task in flight at a time, preventing overlapping buffer reload storms during branch checkout
+- [x] Fix: `BlockMap::sync` subtraction overflow panic — entity header injection deferred via `cx.defer_in` with empty-buffer guard to avoid stale anchors during excerpt rebuilds
 - [x] Tests for GitHub API client (4 tests)
 - [ ] Tests for PR panel
 - [ ] Tests for review session lifecycle
@@ -535,3 +627,6 @@ The main work is bridging the existing local comment system to GitHub's API.
 - [x] Markdown `<img>` tags rendered as clickable alt-text links to image URL
 - [x] Markdown heading bold styling via `style.heading` on `MarkdownStyle`
 - [x] Generalized `extract_html_attribute(tag, attr)` helper for HTML attribute parsing
+- [x] Fix: `fold_buffers` panic when selections reference removed excerpts (`selections_collection.rs`)
+  - [x] `remove_selections_from_buffer` now filters out unresolvable selections instead of keeping them
+  - [x] Prevents "disjoint selection start is not resolvable" assertion failure during branch switch

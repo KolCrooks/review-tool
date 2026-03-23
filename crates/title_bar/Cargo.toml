@@ -38,6 +38,7 @@ icons.workspace = true
 notifications.workspace = true
 pr_detail.workspace = true
 project.workspace = true
+review_session.workspace = true
 recent_projects.workspace = true
 rpc.workspace = true
 semver.workspace = true

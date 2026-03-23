@@ -199,12 +199,20 @@ pub enum CheckRunConclusion {
 #[derive(Debug, Clone, Serialize)]
 pub struct CreateReviewComment {
     pub body: String,
-    pub commit_id: String,
-    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub side: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub start_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub start_side: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -214,7 +222,7 @@ pub struct CreateReview {
     pub comments: Vec<CreateReviewComment>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ReviewEvent {
     Approve,

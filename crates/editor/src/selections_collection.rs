@@ -660,11 +660,16 @@ impl<'snap, 'a> MutableSelectionsCollection<'snap, 'a> {
 
     pub fn remove_selections_from_buffer(&mut self, buffer_id: language::BufferId) {
         let mut changed = false;
+        let snapshot = self.snapshot.buffer_snapshot();
 
         let filtered_selections: Arc<[Selection<Anchor>]> = {
             self.disjoint
                 .iter()
                 .filter(|selection| {
+                    if !snapshot.can_resolve(&selection.start) {
+                        changed = true;
+                        return false;
+                    }
                     if let Some(selection_buffer_id) =
                         self.snapshot.buffer_id_for_anchor(selection.start)
                     {
@@ -672,7 +677,8 @@ impl<'snap, 'a> MutableSelectionsCollection<'snap, 'a> {
                         changed |= should_remove;
                         !should_remove
                     } else {
-                        true
+                        changed = true;
+                        false
                     }
                 })
                 .cloned()

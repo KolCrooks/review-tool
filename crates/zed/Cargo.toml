@@ -120,6 +120,7 @@ picker.workspace = true
 pr_detail.workspace = true
 pr_panel.workspace = true
 profiling.workspace = true
+review_tour.workspace = true
 project.workspace = true
 project_panel.workspace = true
 project_symbols.workspace = true

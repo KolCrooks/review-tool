@@ -120,6 +120,10 @@ impl GitRepository for FakeGitRepository {
         self.executor.spawn(async move { fut.await.ok() }).boxed()
     }
 
+    fn load_text_at_ref(&self, path: RepoPath, _git_ref: String) -> BoxFuture<'_, Option<String>> {
+        self.load_committed_text(path)
+    }
+
     fn load_blob_content(&self, oid: git::Oid) -> BoxFuture<'_, Result<String>> {
         self.with_state_async(false, move |state| {
             state.oids.get(&oid).cloned().context("oid does not exist")

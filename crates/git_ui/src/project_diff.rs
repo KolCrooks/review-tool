@@ -2,9 +2,12 @@ use crate::{
     conflict_view::ConflictAddon,
     git_panel::{GitPanel, GitPanelAddon, GitStatusEntry},
     git_panel_settings::GitPanelSettings,
+    inline_comments::InlineCommentBlocks,
     resolve_active_repository,
 };
 use anyhow::{Context as _, Result, anyhow};
+use std::path::Path;
+use github_api::{CreateReview, CreateReviewComment, ReviewEvent};
 use buffer_diff::{BufferDiff, DiffHunkSecondaryStatus};
 use collections::{HashMap, HashSet};
 use editor::{
@@ -20,11 +23,11 @@ use git::{
     status::FileStatus,
 };
 use gpui::{
-    Action, AnyElement, App, AppContext as _, AsyncWindowContext, Entity, EventEmitter,
+    Action, AnyElement, App, AppContext as _, AsyncWindowContext, Corner, Entity, EventEmitter,
     FocusHandle, Focusable, Render, Subscription, Task, WeakEntity, actions,
 };
 use language::{Anchor, Buffer, BufferId, Capability, OffsetRangeExt};
-use multi_buffer::{MultiBuffer, PathKey};
+use multi_buffer::{MultiBuffer, PathKey, ToPoint};
 use project::{
     Project, ProjectPath,
     git_store::{
@@ -37,8 +40,12 @@ use smol::future::yield_now;
 use std::any::{Any, TypeId};
 use std::sync::Arc;
 use theme::ActiveTheme;
-use ui::{DiffStat, Divider, KeyBinding, Tooltip, prelude::*, vertical_divider};
+use ui::{
+    ContextMenu, DiffStat, Divider, KeyBinding, PopoverMenu, Tooltip, prelude::*,
+    vertical_divider,
+};
 use util::{ResultExt as _, rel_path::RelPath};
+use notifications::status_toast::{StatusToast, ToastIcon};
 use workspace::{
     CloseActiveItem, ItemNavHistory, SerializableItem, ToolbarItemEvent, ToolbarItemLocation,
     ToolbarItemView, Workspace,
@@ -48,6 +55,7 @@ use workspace::{
 };
 use zed_actions::agent::ReviewBranchDiff;
 use ztracing::instrument;
+use std::process::Command;
 
 actions!(
     git,
@@ -61,6 +69,10 @@ actions!(
         BranchDiff,
         /// Opens a new agent thread with the branch diff for review.
         ReviewDiff,
+        /// Submits all local review comments to GitHub as a PR review.
+        SubmitReviewToGitHub,
+        /// Toggles between Git line-diff and semantic entity-level diff.
+        ToggleDiffMode,
         LeaderAndFollower,
     ]
 );
@@ -75,8 +87,24 @@ pub struct ProjectDiff {
     focus_handle: FocusHandle,
     pending_scroll: Option<PathKey>,
     review_comment_count: usize,
-    _task: Task<Result<()>>,
+    review_verdict: ReviewEvent,
+    submitting_review: bool,
+    inline_comment_blocks: InlineCommentBlocks,
+    diff_mode: DiffMode,
+    sem_diff_result: Option<sem_diff::SemDiffResult>,
+    sem_diff_computing: bool,
+    sem_entity_block_ids: Vec<editor::display_map::CustomBlockId>,
+    refresh_task: Task<Result<()>>,
+    refresh_pending: Option<RefreshReason>,
+    refreshing: bool,
     _subscription: Subscription,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiffMode {
+    #[default]
+    Git,
+    Semantic,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +124,15 @@ impl ProjectDiff {
         workspace.register_action(Self::deploy_branch_diff);
         workspace.register_action(|workspace, _: &Add, window, cx| {
             Self::deploy(workspace, &Diff, window, cx);
+        });
+        workspace.register_action(Self::handle_submit_review_to_github);
+        workspace.register_action(|workspace, action: &ToggleDiffMode, window, cx| {
+            if let Some(project_diff) = workspace
+                .active_item(cx)
+                .and_then(|item| item.downcast::<Self>())
+            {
+                project_diff.update(cx, |this, cx| this.toggle_diff_mode(action, window, cx));
+            }
         });
         workspace::register_serializable_item::<ProjectDiff>(cx);
     }
@@ -400,10 +437,7 @@ impl ProjectDiff {
             window,
             move |this, _git_store, event, window, cx| match event {
                 BranchDiffEvent::FileListChanged => {
-                    this._task = window.spawn(cx, {
-                        let this = cx.weak_entity();
-                        async |cx| Self::refresh(this, RefreshReason::StatusesChanged, cx).await
-                    })
+                    this.schedule_refresh(RefreshReason::StatusesChanged, window, cx);
                 }
             },
         );
@@ -418,17 +452,19 @@ impl ProjectDiff {
             if is_sort_by_path != was_sort_by_path
                 || is_collapse_untracked_diff != was_collapse_untracked_diff
             {
-                this._task = {
-                    window.spawn(cx, {
-                        let this = cx.weak_entity();
-                        async |cx| Self::refresh(this, RefreshReason::StatusesChanged, cx).await
-                    })
-                }
+                this.schedule_refresh(RefreshReason::StatusesChanged, window, cx);
             }
             was_sort_by_path = is_sort_by_path;
             was_collapse_untracked_diff = is_collapse_untracked_diff;
         })
         .detach();
+
+        // Re-inject inline comments when the ActiveReview global changes
+        // (e.g. when review comments finish loading in the background).
+        let review_observer =
+            cx.observe_global_in::<review_session::ActiveReview>(window, |this, window, cx| {
+                this.inject_review_comments(window, cx);
+            });
 
         let task = window.spawn(cx, {
             let this = cx.weak_entity();
@@ -445,10 +481,22 @@ impl ProjectDiff {
             buffer_diff_subscriptions: Default::default(),
             pending_scroll: None,
             review_comment_count: 0,
-            _task: task,
+            review_verdict: ReviewEvent::Comment,
+            submitting_review: false,
+            inline_comment_blocks: InlineCommentBlocks::new(),
+            diff_mode: DiffMode::default(),
+            sem_diff_result: None,
+            sem_diff_computing: false,
+            sem_entity_block_ids: Vec::new(),
+            refresh_task: task,
+            refresh_pending: None,
+            refreshing: false,
             _subscription: Subscription::join(
                 branch_diff_subscription,
-                Subscription::join(editor_subscription, review_comment_subscription),
+                Subscription::join(
+                    editor_subscription,
+                    Subscription::join(review_comment_subscription, review_observer),
+                ),
             ),
         }
     }
@@ -587,6 +635,26 @@ impl ProjectDiff {
         &self.editor
     }
 
+    /// Returns a reference to the multibuffer backing the diff view.
+    pub fn multibuffer(&self) -> &Entity<MultiBuffer> {
+        &self.multibuffer
+    }
+
+    /// Returns the cached semantic diff result, if any.
+    pub fn sem_diff_result(&self) -> Option<&sem_diff::SemDiffResult> {
+        self.sem_diff_result.as_ref()
+    }
+
+    /// Navigate to a file by its path key (public wrapper for move_to_path).
+    pub fn move_to_path_key(
+        &mut self,
+        path_key: PathKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_to_path(path_key, window, cx);
+    }
+
     fn button_states(&self, cx: &App) -> ButtonStates {
         let editor = self.editor.read(cx).rhs_editor().read(cx);
         let snapshot = self.multibuffer.read(cx).snapshot(cx);
@@ -651,6 +719,58 @@ impl ProjectDiff {
         }
     }
 
+    fn schedule_refresh(
+        &mut self,
+        reason: RefreshReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refreshing {
+            // A refresh is already in progress. Record the reason so we
+            // re-run when the current refresh finishes, rather than
+            // spawning a competing task that loads the same buffers.
+            let pending = self.refresh_pending.get_or_insert(reason);
+            // Escalate: StatusesChanged is more comprehensive than DiffChanged.
+            if reason == RefreshReason::StatusesChanged {
+                *pending = RefreshReason::StatusesChanged;
+            }
+            return;
+        }
+
+        self.refreshing = true;
+        self.refresh_task = window.spawn(cx, {
+            let this = cx.weak_entity();
+            async move |cx| {
+                let result = Self::refresh(this.clone(), reason, cx).await;
+
+                // After completing, check if another refresh was requested while
+                // we were working. If so, run it now.
+                loop {
+                    let next = this
+                        .update(cx, |this, cx| {
+                            let next = this.refresh_pending.take();
+                            if next.is_none() {
+                                this.refreshing = false;
+                            }
+                            cx.notify();
+                            next
+                        })
+                        .ok()
+                        .flatten();
+
+                    match next {
+                        Some(next_reason) => {
+                            Self::refresh(this.clone(), next_reason, cx).await.ok();
+                        }
+                        None => break,
+                    }
+                }
+
+                result
+            }
+        });
+    }
+
     fn handle_editor_event(
         &mut self,
         editor: &Entity<SplittableEditor>,
@@ -674,9 +794,7 @@ impl ProjectDiff {
                     .ok();
             }
             EditorEvent::Saved => {
-                self._task = cx.spawn_in(window, async move |this, cx| {
-                    Self::refresh(this, RefreshReason::EditorSaved, cx).await
-                });
+                self.schedule_refresh(RefreshReason::EditorSaved, window, cx);
             }
             _ => {}
         }
@@ -698,10 +816,7 @@ impl ProjectDiff {
         cx: &mut Context<Self>,
     ) -> Option<BufferId> {
         let subscription = cx.subscribe_in(&diff, window, move |this, _, _, window, cx| {
-            this._task = window.spawn(cx, {
-                let this = cx.weak_entity();
-                async |cx| Self::refresh(this, RefreshReason::DiffChanged, cx).await
-            })
+            this.schedule_refresh(RefreshReason::DiffChanged, window, cx);
         });
         self.buffer_diff_subscriptions
             .insert(path_key.path.clone(), (diff.clone(), subscription));
@@ -890,19 +1005,426 @@ impl ProjectDiff {
                 })?;
             }
         }
-        this.update(cx, |this, cx| {
+        this.update_in(cx, |this, window, cx| {
             if !buffers_to_fold.is_empty() {
                 this.editor.update(cx, |editor, cx| {
-                    editor
-                        .rhs_editor()
-                        .update(cx, |editor, cx| editor.fold_buffers(buffers_to_fold, cx));
+                    editor.rhs_editor().update(cx, |editor, cx| {
+                        // Reset selections to a safe anchor before folding.
+                        // During a branch switch, excerpts may have been removed
+                        // while the editor still holds selections pointing to
+                        // them. fold_buffers calls change_with which asserts
+                        // all selections are resolvable.
+                        if !editor.buffer().read(cx).is_empty() {
+                            editor.change_selections(
+                                SelectionEffects::no_scroll(),
+                                window,
+                                cx,
+                                |selections| {
+                                    selections.select_ranges([
+                                        multi_buffer::Anchor::min()
+                                            ..multi_buffer::Anchor::min(),
+                                    ]);
+                                },
+                            );
+                        }
+                        editor.fold_buffers(buffers_to_fold, cx);
+                    });
                 });
             }
+
             this.pending_scroll.take();
             cx.notify();
+
+            // Defer comment injection so it runs after this update cycle
+            // completes and all excerpt/selection state is settled.
+            if review_session::ActiveReview::is_active(cx) {
+                cx.defer_in(window, |this, window, cx| {
+                    this.inject_review_comments(window, cx);
+                });
+            }
         })?;
 
         Ok(())
+    }
+
+    fn handle_submit_review_to_github(
+        workspace: &mut Workspace,
+        _: &SubmitReviewToGitHub,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Some(review) = review_session::ActiveReview::get(cx) else {
+            return;
+        };
+
+        let github_client = review.github_client.clone();
+        let repo_info = review.repo_info.clone();
+        let pr_number = review.pr_number;
+        let head_sha = review.head_sha.clone();
+
+        // Collect all local review comments from the active editor
+        let Some(project_diff) = workspace
+            .active_item(cx)
+            .and_then(|item| item.downcast::<Self>())
+        else {
+            return;
+        };
+
+        if project_diff.read(cx).submitting_review {
+            return;
+        }
+
+        let (stored_comments, verdict) = project_diff.update(cx, |project_diff, cx| {
+            let editor = project_diff.editor.read(cx).rhs_editor().clone();
+            let comments =
+                editor.update(cx, |editor, cx| editor.take_all_review_comments(cx));
+            (comments, project_diff.review_verdict)
+        });
+
+        if stored_comments.is_empty() && verdict == ReviewEvent::Comment {
+            return;
+        }
+
+        // Convert stored comments to GitHub API format
+        let snapshot = project_diff.read(cx).multibuffer.read(cx).snapshot(cx);
+        let mut github_comments = Vec::new();
+        for (hunk_key, comments) in &stored_comments {
+            let path = hunk_key.file_path.as_unix_str().to_owned();
+            for comment in comments {
+                let multi_point = comment.range.start.to_point(&snapshot);
+                let line = snapshot
+                    .point_to_buffer_point(multi_point)
+                    .map(|(_, point, _)| point.row + 1)
+                    .unwrap_or(multi_point.row + 1);
+
+                github_comments.push(CreateReviewComment {
+                    body: comment.comment.clone(),
+                    commit_id: Some(head_sha.clone()),
+                    path: Some(path.clone()),
+                    line: Some(line),
+                    side: Some("RIGHT".to_string()),
+                    start_line: None,
+                    start_side: None,
+                    in_reply_to: None,
+                });
+            }
+        }
+
+        let comment_count = github_comments.len();
+        let review = CreateReview {
+            body: None,
+            event: verdict,
+            comments: github_comments,
+        };
+
+        project_diff.update(cx, |pd, cx| {
+            pd.submitting_review = true;
+            cx.notify();
+        });
+
+        let workspace_weak = cx.weak_entity();
+        let project_diff_weak = project_diff.downgrade();
+        window
+            .spawn(cx, {
+                async move |cx| {
+                    let result = github_client
+                        .submit_review(&repo_info, pr_number, &review)
+                        .await;
+
+                    match result {
+                        Ok(_review) => {
+                            let verdict_name = match verdict {
+                                ReviewEvent::Approve => "Approved",
+                                ReviewEvent::RequestChanges => "Requested changes on",
+                                ReviewEvent::Comment => "Commented on",
+                            };
+                            let message = if comment_count > 0 {
+                                format!(
+                                    "{} PR #{} with {} comment{}",
+                                    verdict_name,
+                                    pr_number,
+                                    comment_count,
+                                    if comment_count == 1 { "" } else { "s" },
+                                )
+                            } else {
+                                format!("{} PR #{}", verdict_name, pr_number)
+                            };
+                            workspace_weak
+                                .update(cx, |workspace, cx| {
+                                    let toast =
+                                        StatusToast::new(message, cx, |this, _cx| {
+                                            this.icon(
+                                                ToastIcon::new(IconName::Check)
+                                                    .color(Color::Success),
+                                            )
+                                            .dismiss_button(true)
+                                        });
+                                    workspace.toggle_status_toast(toast, cx);
+                                })
+                                .ok();
+                            project_diff_weak
+                                .update(cx, |project_diff, cx| {
+                                    project_diff.review_verdict = ReviewEvent::Comment;
+                                    project_diff.submitting_review = false;
+                                    cx.notify();
+                                })
+                                .ok();
+                        }
+                        Err(error) => {
+                            log::error!("Failed to submit review to GitHub: {}", error);
+                            let message =
+                                format!("Failed to submit review: {}", error);
+                            workspace_weak
+                                .update(cx, |workspace, cx| {
+                                    let toast =
+                                        StatusToast::new(message, cx, |this, _cx| {
+                                            this.icon(
+                                                ToastIcon::new(IconName::XCircle)
+                                                    .color(Color::Error),
+                                            )
+                                            .dismiss_button(true)
+                                        });
+                                    workspace.toggle_status_toast(toast, cx);
+                                })
+                                .ok();
+                            project_diff_weak
+                                .update(cx, |project_diff, cx| {
+                                    project_diff.submitting_review = false;
+                                    cx.notify();
+                                })
+                                .ok();
+                        }
+                    }
+
+                    anyhow::Ok(())
+                }
+            })
+            .detach();
+    }
+
+    fn toggle_diff_mode(&mut self, _: &ToggleDiffMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff_mode = match self.diff_mode {
+            DiffMode::Git => DiffMode::Semantic,
+            DiffMode::Semantic => DiffMode::Git,
+        };
+
+        if self.diff_mode == DiffMode::Semantic && self.sem_diff_result.is_none() && !self.sem_diff_computing {
+            self.compute_semantic_diff(cx);
+        }
+
+        cx.defer_in(window, |this, window, cx| {
+            this.inject_semantic_entity_headers(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn compute_semantic_diff(&mut self, cx: &mut Context<Self>) {
+        let Some(review) = review_session::ActiveReview::get(cx) else {
+            return;
+        };
+
+        let working_dir = review.working_dir.clone();
+        let head_sha = review.head_sha.clone();
+
+        let DiffBase::Merge { base_ref } = self.diff_base(cx).clone() else {
+            return;
+        };
+
+        self.sem_diff_computing = true;
+        cx.notify();
+
+        let base_ref_str = base_ref.to_string();
+        let task = cx.background_spawn(async move {
+            collect_file_changes_and_diff(&working_dir, &base_ref_str, &head_sha)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.sem_diff_computing = false;
+                match result {
+                    Ok(diff_result) => {
+                        this.sem_diff_result = Some(diff_result);
+                    }
+                    Err(err) => {
+                        log::error!("Semantic diff computation failed: {err:#}");
+                    }
+                }
+                cx.notify();
+            }).ok();
+        })
+        .detach();
+    }
+
+    fn inject_semantic_entity_headers(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let editor_handle = self.editor.read(cx).rhs_editor().clone();
+
+        // Clear existing entity blocks and renamed row overrides
+        if !self.sem_entity_block_ids.is_empty() {
+            let block_ids = std::mem::take(&mut self.sem_entity_block_ids);
+            editor_handle.update(cx, |editor, cx| {
+                editor.remove_blocks(block_ids.into_iter().collect(), None, cx);
+            });
+        }
+        editor_handle.update(cx, |editor, cx| {
+            editor.clear_semantic_renamed_rows(cx);
+        });
+
+        if self.diff_mode != DiffMode::Semantic {
+            return;
+        }
+
+        if self.multibuffer.read(cx).is_empty() {
+            return;
+        }
+
+        let Some(sem_result) = &self.sem_diff_result else {
+            return;
+        };
+
+        if sem_result.is_empty() {
+            return;
+        }
+
+        // Phase 1: Collect anchors and highlight ranges (read-only access to multibuffer).
+        struct PendingEntityBlock {
+            anchor: multi_buffer::Anchor,
+            label: String,
+            status: sem_diff::EntityStatus,
+        }
+
+        let (pending_blocks, renamed_rows) = {
+            let multibuffer = self.multibuffer.read(cx);
+            let snapshot = multibuffer.read(cx);
+            let mut blocks = Vec::new();
+            let mut renamed_row_set: collections::HashSet<(language::BufferId, u32)> =
+                collections::HashSet::default();
+
+            for entity in &sem_result.entities {
+                let entity_path = entity.file_path.to_string_lossy();
+
+                let path_key = multibuffer.paths().find(|key| {
+                    key.path.as_unix_str().ends_with(entity_path.as_ref())
+                });
+
+                let Some(path_key) = path_key else {
+                    continue;
+                };
+
+                let Some(excerpt_id) = multibuffer.excerpts_for_path(path_key).next() else {
+                    continue;
+                };
+
+                let Some(buffer) = snapshot.buffer_for_excerpt(excerpt_id) else {
+                    continue;
+                };
+
+                let text_anchor = buffer.anchor_before(language::Point::new(0, 0));
+                let Some(anchor) = snapshot.anchor_in_excerpt(excerpt_id, text_anchor) else {
+                    continue;
+                };
+
+                blocks.push(PendingEntityBlock {
+                    anchor,
+                    label: entity.display_label(),
+                    status: entity.status,
+                });
+
+                // For renamed/moved entities, collect buffer rows so the diff
+                // renderer can paint them with the renamed color.
+                if matches!(entity.status, sem_diff::EntityStatus::Renamed | sem_diff::EntityStatus::Moved) {
+                    if let (Some(start_line), Some(end_line)) = (entity.start_line, entity.end_line) {
+                        let buffer_id = buffer.remote_id();
+                        let start_row = start_line.saturating_sub(1);
+                        for row in start_row..end_line {
+                            renamed_row_set.insert((buffer_id, row));
+                        }
+                    }
+                }
+            }
+            (blocks, renamed_row_set)
+        };
+
+        if pending_blocks.is_empty() {
+            return;
+        }
+
+        // Phase 2: Build and insert blocks + highlights (mutable access to editor).
+        let blocks: Vec<_> = pending_blocks
+            .into_iter()
+            .map(|item| {
+                let label = item.label;
+                let status = item.status;
+
+                let render: editor::display_map::RenderBlock = Arc::new(move |block_cx| {
+                    let colors = block_cx.app.theme().colors();
+                    let (color, icon_name) = match status {
+                        sem_diff::EntityStatus::Added => (Color::Created, IconName::Plus),
+                        sem_diff::EntityStatus::Modified => (Color::Modified, IconName::Pencil),
+                        sem_diff::EntityStatus::Deleted => (Color::Deleted, IconName::Dash),
+                        sem_diff::EntityStatus::Moved | sem_diff::EntityStatus::Renamed => {
+                            (Color::Accent, IconName::ArrowRight)
+                        }
+                    };
+                    h_flex()
+                        .px_2()
+                        .py_0p5()
+                        .gap_1()
+                        .items_center()
+                        .bg(colors.surface_background)
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .child(Icon::new(icon_name).size(IconSize::XSmall).color(color))
+                        .child(
+                            Label::new(label.clone())
+                                .size(LabelSize::Small)
+                                .color(color),
+                        )
+                        .into_any_element()
+                });
+
+                editor::display_map::BlockProperties {
+                    placement: editor::display_map::BlockPlacement::Above(item.anchor),
+                    height: Some(1),
+                    style: editor::display_map::BlockStyle::Sticky,
+                    render,
+                    priority: 1,
+                }
+            })
+            .collect();
+
+        editor_handle.update(cx, |editor, cx| {
+            self.sem_entity_block_ids = editor.insert_blocks(blocks, None, cx);
+            editor.set_semantic_renamed_rows(renamed_rows, cx);
+        });
+    }
+
+    fn inject_review_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !review_session::ActiveReview::is_active(cx) {
+            return;
+        }
+
+        // Phase 1: Collect comment data (read-only access to multibuffer)
+        let resolved_blocks = {
+            let multibuffer = self.multibuffer.read(cx);
+            InlineCommentBlocks::collect(&multibuffer, cx)
+        };
+
+        if resolved_blocks.is_empty() {
+            return;
+        }
+
+        // Phase 2: Insert blocks into editor (mutable access)
+        let editor_handle = self.editor.read(cx).rhs_editor().clone();
+        let language_registry = self.project.read(cx).languages().clone();
+        let mut inline_blocks =
+            std::mem::replace(&mut self.inline_comment_blocks, InlineCommentBlocks::new());
+
+        editor_handle.update(cx, |editor, cx| {
+            inline_blocks.insert(editor, resolved_blocks, Some(language_registry), window, cx);
+        });
+
+        self.inline_comment_blocks = inline_blocks;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -913,6 +1435,96 @@ impl ProjectDiff {
             .map(|key| key.path.clone())
             .collect()
     }
+}
+
+/// Runs `git diff` using merge-base to collect changed files with content,
+/// then runs semantic diff. This is meant to be called from a background thread.
+fn collect_file_changes_and_diff(
+    working_dir: &Path,
+    base_ref: &str,
+    head_ref: &str,
+) -> anyhow::Result<sem_diff::SemDiffResult> {
+    // Compute the merge-base so we only see changes introduced by the PR,
+    // not everything that diverged on the base branch.
+    let merge_base_output = Command::new("git")
+        .args(["merge-base", base_ref, head_ref])
+        .current_dir(working_dir)
+        .output()
+        .context("Failed to run git merge-base")?;
+
+    let merge_base = if merge_base_output.status.success() {
+        String::from_utf8_lossy(&merge_base_output.stdout)
+            .trim()
+            .to_string()
+    } else {
+        base_ref.to_string()
+    };
+
+    let output = Command::new("git")
+        .args(["diff", "--name-status", &merge_base, head_ref])
+        .current_dir(working_dir)
+        .output()
+        .context("Failed to run git diff --name-status")?;
+
+    if !output.status.success() {
+        anyhow::bail!(
+            "git diff --name-status failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let name_status = String::from_utf8_lossy(&output.stdout);
+    let mut file_changes = Vec::new();
+
+    for line in name_status.lines() {
+        let parts: Vec<&str> = line.splitn(2, '\t').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let (status_char, path) = (parts[0].chars().next().unwrap_or('M'), parts[1]);
+
+        let before_content = if status_char != 'A' {
+            git_show_file(working_dir, &merge_base, path).ok()
+        } else {
+            None
+        };
+        let after_content = if status_char != 'D' {
+            git_show_file(working_dir, head_ref, path).ok()
+        } else {
+            None
+        };
+
+        let status = match status_char {
+            'A' => sem_diff::FileStatus::Added,
+            'D' => sem_diff::FileStatus::Deleted,
+            'R' => sem_diff::FileStatus::Renamed,
+            _ => sem_diff::FileStatus::Modified,
+        };
+
+        file_changes.push(sem_diff::FileChange {
+            file_path: path.to_string(),
+            status,
+            old_file_path: None,
+            before_content,
+            after_content,
+        });
+    }
+
+    Ok(sem_diff::compute_diff(&file_changes))
+}
+
+fn git_show_file(working_dir: &Path, git_ref: &str, path: &str) -> anyhow::Result<String> {
+    let output = Command::new("git")
+        .args(["show", &format!("{git_ref}:{path}")])
+        .current_dir(working_dir)
+        .output()
+        .context("Failed to run git show")?;
+
+    if !output.status.success() {
+        anyhow::bail!("git show failed for {git_ref}:{path}");
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn sort_prefix(repo: &Repository, repo_path: &RepoPath, status: FileStatus, cx: &App) -> u64 {
@@ -1587,6 +2199,58 @@ impl Render for ProjectDiffToolbar {
     }
 }
 
+fn sem_status_header(status: sem_diff::EntityStatus) -> (&'static str, Color) {
+    match status {
+        sem_diff::EntityStatus::Added => ("+ Added", Color::Created),
+        sem_diff::EntityStatus::Modified => ("~ Modified", Color::Modified),
+        sem_diff::EntityStatus::Deleted => ("- Deleted", Color::Deleted),
+        sem_diff::EntityStatus::Moved => ("→ Moved", Color::Accent),
+        sem_diff::EntityStatus::Renamed => ("→ Renamed", Color::Accent),
+    }
+}
+
+fn sem_kind_label(kind: sem_diff::EntityKind) -> &'static str {
+    match kind {
+        sem_diff::EntityKind::Function => "fn",
+        sem_diff::EntityKind::Method => "method",
+        sem_diff::EntityKind::Class => "class",
+        sem_diff::EntityKind::Struct => "struct",
+        sem_diff::EntityKind::Enum => "enum",
+        sem_diff::EntityKind::Interface => "trait",
+        sem_diff::EntityKind::Module => "mod",
+        sem_diff::EntityKind::Constant => "const",
+        sem_diff::EntityKind::Variable => "var",
+        sem_diff::EntityKind::Type => "type",
+        sem_diff::EntityKind::Other => "entity",
+    }
+}
+
+fn review_verdict_label(verdict: ReviewEvent, comment_count: usize) -> String {
+    match verdict {
+        ReviewEvent::Comment => {
+            if comment_count > 0 {
+                format!("Comment ({})", comment_count)
+            } else {
+                "Comment".to_string()
+            }
+        }
+        ReviewEvent::Approve => {
+            if comment_count > 0 {
+                format!("Approve ({})", comment_count)
+            } else {
+                "Approve".to_string()
+            }
+        }
+        ReviewEvent::RequestChanges => {
+            if comment_count > 0 {
+                format!("Request Changes ({})", comment_count)
+            } else {
+                "Request Changes".to_string()
+            }
+        }
+    }
+}
+
 fn render_send_review_to_agent_button(review_count: usize, focus_handle: &FocusHandle) -> Button {
     Button::new(
         "send-review",
@@ -1668,6 +2332,19 @@ impl Render for BranchDiffToolbar {
 
         let is_multibuffer_empty = project_diff.read(cx).multibuffer.read(cx).is_empty();
         let is_ai_enabled = false;
+        let is_review_active = review_session::ActiveReview::is_active(cx);
+        let diff_mode = project_diff.read(cx).diff_mode;
+        let sem_diff_computing = project_diff.read(cx).sem_diff_computing;
+        let sem_diff_summary = project_diff
+            .read(cx)
+            .sem_diff_result
+            .as_ref()
+            .map(|r| r.summary());
+        let sem_grouped_changes = project_diff
+            .read(cx)
+            .sem_diff_result
+            .as_ref()
+            .map(|r| r.grouped_changes());
 
         let show_review_button = !is_multibuffer_empty && is_ai_enabled;
 
@@ -1678,6 +2355,101 @@ impl Render for BranchDiffToolbar {
             .flex_wrap()
             .justify_end()
             .gap_2()
+            .when(is_review_active && !is_multibuffer_empty, |this| {
+                let focus_handle = focus_handle.clone();
+                let diff_mode_label = match diff_mode {
+                    DiffMode::Git => "Git Diff",
+                    DiffMode::Semantic => "Semantic Diff",
+                };
+                let button_style = match diff_mode {
+                    DiffMode::Git => ui::ButtonStyle::Subtle,
+                    DiffMode::Semantic => ui::ButtonStyle::Tinted(ui::TintColor::Accent),
+                };
+                this.child(
+                    Button::new("toggle-diff-mode", diff_mode_label)
+                        .style(button_style)
+                        .start_icon(
+                            Icon::new(IconName::Diff)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .disabled(sem_diff_computing)
+                        .tooltip(Tooltip::for_action_title_in(
+                            "Toggle between Git and Semantic diff modes",
+                            &ToggleDiffMode,
+                            &focus_handle,
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dispatch_action(&ToggleDiffMode, window, cx)
+                        })),
+                )
+                .when(sem_diff_computing, |this| {
+                    this.child(
+                        Label::new("Computing\u{2026}")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                })
+                .when_some(sem_diff_summary, |this, summary| {
+                    this.child(
+                        PopoverMenu::new("sem-diff-entities-menu")
+                            .trigger(
+                                Button::new("sem-diff-summary", summary)
+                                    .style(ui::ButtonStyle::Subtle)
+                                    .label_size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .menu({
+                                let grouped = sem_grouped_changes.clone();
+                                move |window, cx| {
+                                    let groups = grouped.as_ref()?;
+                                    if groups.is_empty() {
+                                        return None;
+                                    }
+                                    Some(ContextMenu::build(window, cx, {
+                                        let groups = groups.clone();
+                                        move |mut menu, _, _| {
+                                            for (status, kinds) in &groups {
+                                                let (header, color) = sem_status_header(*status);
+                                                menu = menu.custom_entry(
+                                                    {
+                                                        let header = header.to_string();
+                                                        move |_window, _cx| {
+                                                            Label::new(header.clone())
+                                                                .size(LabelSize::Small)
+                                                                .weight(gpui::FontWeight::BOLD)
+                                                                .color(color)
+                                                                .into_any_element()
+                                                        }
+                                                    },
+                                                    |_, _| {},
+                                                );
+                                                for (kind, count) in kinds {
+                                                    let kind_label = sem_kind_label(*kind);
+                                                    let label = format!("  {count} {kind_label}");
+                                                    menu = menu.custom_entry(
+                                                        {
+                                                            move |_window, _cx| {
+                                                                Label::new(label.clone())
+                                                                    .size(LabelSize::Small)
+                                                                    .color(Color::Muted)
+                                                                    .into_any_element()
+                                                            }
+                                                        },
+                                                        |_, _| {},
+                                                    );
+                                                }
+                                            }
+                                            menu
+                                        }
+                                    }))
+                                }
+                            })
+                            .anchor(Corner::TopRight),
+                    )
+                })
+                .child(vertical_divider())
+            })
             .when(!is_multibuffer_empty, |this| {
                 this.child(DiffStat::new(
                     "branch-diff-stat",
@@ -1709,7 +2481,101 @@ impl Render for BranchDiffToolbar {
                         })),
                 )
             })
-            .when(review_count > 0, |this| {
+            .when(is_review_active, |this| {
+                let (verdict, is_submitting) = {
+                    let pd_ref = project_diff.read(cx);
+                    (pd_ref.review_verdict, pd_ref.submitting_review)
+                };
+
+                let verdict_label = if is_submitting {
+                    "Submitting\u{2026}".to_string()
+                } else {
+                    review_verdict_label(verdict, review_count)
+                };
+                let project_diff_weak = project_diff.downgrade();
+
+                let button_style = match verdict {
+                    ReviewEvent::Approve => {
+                        ui::ButtonStyle::Tinted(ui::TintColor::Success)
+                    }
+                    ReviewEvent::RequestChanges => {
+                        ui::ButtonStyle::Tinted(ui::TintColor::Error)
+                    }
+                    ReviewEvent::Comment => ui::ButtonStyle::Filled,
+                };
+
+                this.child(vertical_divider())
+                    .child(
+                        Button::new("submit-review-github", verdict_label)
+                            .style(button_style)
+                            .disabled(is_submitting)
+                            .tooltip(Tooltip::for_action_title_in(
+                                "Submit review to GitHub",
+                                &SubmitReviewToGitHub,
+                                &focus_handle,
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dispatch_action(&SubmitReviewToGitHub, window, cx)
+                            })),
+                    )
+                    .child(
+                        PopoverMenu::new("review-verdict-menu")
+                            .trigger(
+                                IconButton::new("review-verdict-trigger", IconName::ChevronDown)
+                                    .icon_size(IconSize::Small)
+                                    .icon_color(Color::Muted),
+                            )
+                            .menu(move |window, cx| {
+                                let project_diff_weak = project_diff_weak.clone();
+                                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                                    let pd1 = project_diff_weak.clone();
+                                    let pd2 = project_diff_weak.clone();
+                                    let pd3 = project_diff_weak.clone();
+                                    menu.toggleable_entry(
+                                        "Comment",
+                                        verdict == ReviewEvent::Comment,
+                                        IconPosition::Start,
+                                        None::<Box<dyn Action>>,
+                                        move |_, cx| {
+                                            pd1.update(cx, |pd, cx| {
+                                                pd.review_verdict = ReviewEvent::Comment;
+                                                cx.notify();
+                                            })
+                                            .ok();
+                                        },
+                                    )
+                                    .toggleable_entry(
+                                        "Approve",
+                                        verdict == ReviewEvent::Approve,
+                                        IconPosition::Start,
+                                        None::<Box<dyn Action>>,
+                                        move |_, cx| {
+                                            pd2.update(cx, |pd, cx| {
+                                                pd.review_verdict = ReviewEvent::Approve;
+                                                cx.notify();
+                                            })
+                                            .ok();
+                                        },
+                                    )
+                                    .toggleable_entry(
+                                        "Request Changes",
+                                        verdict == ReviewEvent::RequestChanges,
+                                        IconPosition::Start,
+                                        None::<Box<dyn Action>>,
+                                        move |_, cx| {
+                                            pd3.update(cx, |pd, cx| {
+                                                pd.review_verdict = ReviewEvent::RequestChanges;
+                                                cx.notify();
+                                            })
+                                            .ok();
+                                        },
+                                    )
+                                }))
+                            })
+                            .anchor(Corner::TopRight),
+                    )
+            })
+            .when(review_count > 0 && !is_review_active, |this| {
                 this.child(vertical_divider()).child(
                     render_send_review_to_agent_button(review_count, &focus_handle).on_click(
                         cx.listener(|this, _, window, cx| {

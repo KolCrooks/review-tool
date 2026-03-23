@@ -87,6 +87,10 @@ members = [
     "crates/platform_title_bar",
     "crates/pr_detail",
     "crates/pr_panel",
+    "crates/review_llm",
+    "crates/review_session",
+    "crates/review_tour",
+    "crates/sem_diff",
     "crates/prettier",
     "crates/project",
     "crates/project_benchmarks",
@@ -153,6 +157,11 @@ members = [
     "crates/zlog_settings",
     "crates/ztracing",
     "crates/ztracing_macro",
+
+    #
+    # Vendored
+    #
+    "vendor/sem-core",
 
     #
     # Extensions
@@ -267,6 +276,10 @@ perf = { path = "tooling/perf" }
 picker = { path = "crates/picker" }
 pr_detail = { path = "crates/pr_detail" }
 pr_panel = { path = "crates/pr_panel" }
+review_llm = { path = "crates/review_llm" }
+review_session = { path = "crates/review_session" }
+review_tour = { path = "crates/review_tour" }
+sem_diff = { path = "crates/sem_diff" }
 prettier = { path = "crates/prettier" }
 settings_profile_selector = { path = "crates/settings_profile_selector" }
 project = { path = "crates/project" }

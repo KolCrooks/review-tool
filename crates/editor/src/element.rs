@@ -35,7 +35,6 @@ use crate::{
 };
 use buffer_diff::{DiffHunkStatus, DiffHunkStatusKind};
 use collections::{BTreeMap, HashMap};
-use feature_flags::{DiffReviewFeatureFlag, FeatureFlagAppExt as _};
 use file_icons::FileIcons;
 use git::{Oid, blame::BlameEntry, commit::ParsedCommitMessage, status::FileStatus};
 use gpui::{
@@ -59,7 +58,7 @@ use multi_buffer::{
 };
 
 use project::{
-    DisableAiSettings, Entry, ProjectPath,
+    Entry, ProjectPath,
     debugger::breakpoint_store::{Breakpoint, BreakpointSessionState},
     project_settings::ProjectSettings,
 };
@@ -1315,13 +1314,7 @@ impl EditorElement {
             }
         }
 
-        // Handle diff review indicator when gutter is hovered in diff mode with AI enabled
-        let show_diff_review = editor.show_diff_review_button()
-            && cx.has_flag::<DiffReviewFeatureFlag>()
-            && !DisableAiSettings::is_ai_disabled_for_buffer(
-                editor.buffer.read(cx).as_singleton().as_ref(),
-                cx,
-            );
+        let show_diff_review = editor.show_diff_review_button();
 
         let diff_review_indicator = if gutter_hovered && show_diff_review {
             let is_visible = editor
@@ -3193,12 +3186,7 @@ impl EditorElement {
         snapshot: &EditorSnapshot,
         cx: &App,
     ) -> Option<(DisplayRow, Option<u32>)> {
-        if !cx.has_flag::<DiffReviewFeatureFlag>() {
-            return None;
-        }
-
-        let show_diff_review_button = self.editor.read(cx).show_diff_review_button();
-        if !show_diff_review_button {
+        if !self.editor.read(cx).show_diff_review_button() {
             return None;
         }
 
@@ -5619,6 +5607,7 @@ impl EditorElement {
                     let background_color = match diff_status.kind {
                         DiffHunkStatusKind::Added => colors.version_control_word_added,
                         DiffHunkStatusKind::Deleted => colors.version_control_word_deleted,
+                        DiffHunkStatusKind::Renamed => colors.version_control_renamed,
                         DiffHunkStatusKind::Modified => {
                             debug_panic!("modified diff status for row info");
                             return None;
@@ -6248,6 +6237,9 @@ impl EditorElement {
                                 }
                                 DiffHunkStatusKind::Deleted => {
                                     cx.theme().colors().version_control_deleted
+                                }
+                                DiffHunkStatusKind::Renamed => {
+                                    cx.theme().colors().version_control_renamed
                                 }
                             },
                         };
@@ -7129,6 +7121,9 @@ impl EditorElement {
                                             }
                                             DiffHunkStatusKind::Deleted => {
                                                 theme.colors().version_control_deleted
+                                            }
+                                            DiffHunkStatusKind::Renamed => {
+                                                theme.colors().version_control_renamed
                                             }
                                         };
                                         ColoredRange {
@@ -9915,10 +9910,25 @@ impl Element for EditorElement {
                             continue;
                         };
 
-                        let background_color = match diff_status.kind {
+                        let effective_kind = if let (Some(buffer_id), Some(buffer_row)) =
+                            (row_info.buffer_id, row_info.buffer_row)
+                        {
+                            if snapshot.semantic_renamed_rows.contains(&(buffer_id, buffer_row)) {
+                                DiffHunkStatusKind::Renamed
+                            } else {
+                                diff_status.kind
+                            }
+                        } else {
+                            diff_status.kind
+                        };
+
+                        let background_color = match effective_kind {
                             DiffHunkStatusKind::Added => cx.theme().colors().version_control_added,
                             DiffHunkStatusKind::Deleted => {
                                 cx.theme().colors().version_control_deleted
+                            }
+                            DiffHunkStatusKind::Renamed => {
+                                cx.theme().colors().version_control_renamed
                             }
                             DiffHunkStatusKind::Modified => {
                                 debug_panic!("modified diff status for row info");

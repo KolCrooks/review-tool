@@ -25,8 +25,9 @@ use fs::Fs;
 use futures::future::Either;
 use futures::{StreamExt, channel::mpsc, select_biased};
 use git_ui::commit_view::CommitViewToolbar;
-use git_ui::git_panel::GitPanel;
 use git_ui::project_diff::{BranchDiffToolbar, ProjectDiffToolbar};
+use git_ui::review_status_panel::ReviewStatusPanel;
+use review_tour::ReviewTourPanel;
 use gpui::{
     Action, App, AppContext as _, Context, DismissEvent, Element, Entity,
     Focusable, KeyBinding, ParentElement, PathPromptOptions, PromptLevel, ReadGlobal, SharedString,
@@ -580,8 +581,9 @@ fn initialize_panels(
         let project_panel = ProjectPanel::load(workspace_handle.clone(), cx.clone());
         let outline_panel = OutlinePanel::load(workspace_handle.clone(), cx.clone());
         let terminal_panel = TerminalPanel::load(workspace_handle.clone(), cx.clone());
-        let git_panel = GitPanel::load(workspace_handle.clone(), cx.clone());
         let pr_panel = pr_panel::PrPanel::load(workspace_handle.clone(), cx.clone());
+        let review_status_panel = ReviewStatusPanel::load(workspace_handle.clone(), cx.clone());
+        let review_tour_panel = ReviewTourPanel::load(workspace_handle.clone(), cx.clone());
 
         async fn add_panel_when_ready(
             panel_task: impl Future<Output = anyhow::Result<Entity<impl workspace::Panel>>> + 'static,
@@ -602,8 +604,9 @@ fn initialize_panels(
             add_panel_when_ready(project_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(outline_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(terminal_panel, workspace_handle.clone(), cx.clone()),
-            add_panel_when_ready(git_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(pr_panel, workspace_handle.clone(), cx.clone()),
+            add_panel_when_ready(review_status_panel, workspace_handle.clone(), cx.clone()),
+            add_panel_when_ready(review_tour_panel, workspace_handle.clone(), cx.clone()),
         );
 
         anyhow::Ok(())

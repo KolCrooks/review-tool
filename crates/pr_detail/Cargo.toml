@@ -26,6 +26,7 @@ language.workspace = true
 log.workspace = true
 markdown.workspace = true
 project.workspace = true
+review_session.workspace = true
 serde.workspace = true
 settings.workspace = true
 theme.workspace = true

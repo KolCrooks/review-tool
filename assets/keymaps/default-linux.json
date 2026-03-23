@@ -450,8 +450,10 @@
       "ctrl-shift-m": "diagnostics::Deploy",
       "ctrl-shift-e": "project_panel::ToggleFocus",
       "ctrl-shift-b": "outline_panel::ToggleFocus",
-      "ctrl-shift-g": "git_panel::ToggleFocus",
       "ctrl-shift-r": "pr_panel::ToggleFocus",
+      "ctrl-shift-v": "review_status_panel::ToggleFocus",
+      "ctrl-shift-t": "review_tour::ToggleFocus",
+      "ctrl-alt-d": "git::ToggleDiffMode",
       "ctrl-shift-d": "debug_panel::ToggleFocus",
       "alt-save": "workspace::SaveAll",
       "ctrl-alt-s": "workspace::SaveAll",
@@ -726,6 +728,13 @@
       "ctrl-enter": "git::Commit",
       "ctrl-shift-enter": "git::Amend",
       "alt-l": "git::GenerateCommitMessage",
+    },
+  },
+  {
+    "context": "ReviewTourPanel",
+    "bindings": {
+      "ctrl-]": "review_tour::NextStep",
+      "ctrl-[": "review_tour::PreviousStep",
     },
   },
   {

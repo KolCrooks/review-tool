@@ -1185,6 +1185,7 @@ pub struct Editor {
     show_runnables: Option<bool>,
     show_breakpoints: Option<bool>,
     show_diff_review_button: bool,
+    semantic_renamed_rows: HashSet<(BufferId, u32)>,
     show_wrap_guides: Option<bool>,
     show_indent_guides: Option<bool>,
     buffers_with_disabled_indent_guides: HashSet<BufferId>,
@@ -1404,6 +1405,7 @@ pub struct EditorSnapshot {
     current_line_highlight: CurrentLineHighlight,
     gutter_hovered: bool,
     semantic_tokens_enabled: bool,
+    pub semantic_renamed_rows: HashSet<(BufferId, u32)>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -2416,6 +2418,7 @@ impl Editor {
             show_runnables: None,
             show_breakpoints: None,
             show_diff_review_button: false,
+            semantic_renamed_rows: HashSet::default(),
             show_wrap_guides: None,
             show_indent_guides,
             buffers_with_disabled_indent_guides: HashSet::default(),
@@ -3268,6 +3271,7 @@ impl Editor {
                 .current_line_highlight
                 .unwrap_or_else(|| EditorSettings::get_global(cx).current_line_highlight),
             gutter_hovered: self.gutter_hovered,
+            semantic_renamed_rows: self.semantic_renamed_rows.clone(),
         }
     }
 
@@ -21584,6 +21588,26 @@ impl Editor {
         cx.notify();
     }
 
+    pub fn set_semantic_renamed_rows(
+        &mut self,
+        rows: HashSet<(BufferId, u32)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.semantic_renamed_rows = rows;
+        cx.notify();
+    }
+
+    pub fn clear_semantic_renamed_rows(&mut self, cx: &mut Context<Self>) {
+        if !self.semantic_renamed_rows.is_empty() {
+            self.semantic_renamed_rows.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn is_semantic_renamed_row(&self, buffer_id: BufferId, row: u32) -> bool {
+        self.semantic_renamed_rows.contains(&(buffer_id, row))
+    }
+
     pub fn set_show_diff_review_button(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_diff_review_button = show;
         cx.notify();
@@ -26487,6 +26511,7 @@ fn update_uncommitted_diff_for_buffer(
     cx: &mut App,
 ) -> Task<()> {
     let mut tasks = Vec::new();
+    let has_review_diff_base = project.read(cx).git_store().read(cx).has_review_diff_base();
     project.update(cx, |project, cx| {
         for buffer in buffers {
             if project::File::from_dyn(buffer.read(cx).file()).is_some() {
@@ -26505,6 +26530,14 @@ fn update_uncommitted_diff_for_buffer(
                 buffer.add_diff(diff, cx);
             }
         });
+
+        // During a PR review, expand all diff hunks inline so individual file
+        // buffers look like the full diff view (not just gutter indicators).
+        if has_review_diff_base {
+            editor.update(cx, |editor, cx| {
+                editor.set_expand_all_diff_hunks(cx);
+            });
+        }
     })
 }
 

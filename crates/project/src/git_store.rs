@@ -102,6 +102,9 @@ pub struct GitStore {
         HashMap<(BufferId, DiffKind), Shared<Task<Result<Entity<BufferDiff>, Arc<anyhow::Error>>>>>,
     diffs: HashMap<BufferId, Entity<BufferGitState>>,
     shared_diffs: HashMap<proto::PeerId, HashMap<BufferId, SharedDiffs>>,
+    /// When set, `open_uncommitted_diff` diffs against this ref (e.g. "origin/main")
+    /// instead of HEAD. Used during PR reviews to show the merge-base diff.
+    review_diff_base_ref: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -533,6 +536,7 @@ impl GitStore {
             loading_diffs: HashMap::default(),
             shared_diffs: HashMap::default(),
             diffs: HashMap::default(),
+            review_diff_base_ref: None,
         }
     }
 
@@ -704,6 +708,19 @@ impl GitStore {
         self.active_repo_id
             .as_ref()
             .map(|id| self.repositories[id].clone())
+    }
+
+    /// Whether a review diff base ref is currently set.
+    pub fn has_review_diff_base(&self) -> bool {
+        self.review_diff_base_ref.is_some()
+    }
+
+    /// Set a ref (e.g. "origin/main") to use as the diff base for all buffers
+    /// instead of HEAD. Clears any cached uncommitted diffs so they are
+    /// recomputed against the new base on next access.
+    pub fn set_review_diff_base_ref(&mut self, base_ref: Option<String>) {
+        self.review_diff_base_ref = base_ref;
+        self.loading_diffs.retain(|&(_, ref kind), _| !matches!(kind, DiffKind::Uncommitted));
     }
 
     pub fn open_unstaged_diff(
@@ -894,13 +911,20 @@ impl GitStore {
             return Task::ready(Err(anyhow!("failed to find git repository for buffer")));
         };
 
+        let review_ref = self.review_diff_base_ref.clone();
         let task = self
             .loading_diffs
             .entry((buffer_id, DiffKind::Uncommitted))
             .or_insert_with(|| {
-                let changes = repo.update(cx, |repo, cx| {
-                    repo.load_committed_text(buffer_id, repo_path, cx)
-                });
+                let changes = if let Some(base_ref) = review_ref {
+                    repo.update(cx, |repo, cx| {
+                        repo.load_text_at_ref(repo_path, base_ref, cx)
+                    })
+                } else {
+                    repo.update(cx, |repo, cx| {
+                        repo.load_committed_text(buffer_id, repo_path, cx)
+                    })
+                };
 
                 // todo(lw): hot foreground spawn
                 cx.spawn(async move |this, cx| {
@@ -6473,6 +6497,26 @@ impl Repository {
                         })
                         .await?;
                     Ok(response.staged_text)
+                }
+            }
+        });
+        cx.spawn(|_: &mut AsyncApp| async move { rx.await? })
+    }
+
+    fn load_text_at_ref(
+        &mut self,
+        repo_path: RepoPath,
+        git_ref: String,
+        cx: &App,
+    ) -> Task<Result<DiffBasesChange>> {
+        let rx = self.send_job(None, move |state, _| async move {
+            match state {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    let text = backend.load_text_at_ref(repo_path, git_ref).await;
+                    anyhow::Ok(DiffBasesChange::SetBoth(text))
+                }
+                RepositoryState::Remote(_) => {
+                    anyhow::bail!("load_text_at_ref not supported for remote repos")
                 }
             }
         });

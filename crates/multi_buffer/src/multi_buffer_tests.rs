@@ -3948,6 +3948,7 @@ fn format_diff(
                 Some(DiffHunkStatusKind::Added) => "+ ",
                 Some(DiffHunkStatusKind::Deleted) => "- ",
                 Some(DiffHunkStatusKind::Modified) => unreachable!(),
+                Some(DiffHunkStatusKind::Renamed) => "→ ",
                 None => {
                     if has_diff && !line.is_empty() {
                         "  "

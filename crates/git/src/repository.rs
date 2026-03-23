@@ -630,6 +630,7 @@ pub trait GitRepository: Send + Sync {
     ///
     /// Also returns `None` for symlinks.
     fn load_committed_text(&self, path: RepoPath) -> BoxFuture<'_, Option<String>>;
+    fn load_text_at_ref(&self, path: RepoPath, git_ref: String) -> BoxFuture<'_, Option<String>>;
     fn load_blob_content(&self, oid: Oid) -> BoxFuture<'_, Result<String>>;
 
     fn set_index_text(
@@ -1316,6 +1317,40 @@ impl GitRepository for RealGitRepository {
 
                 logic(&repo.lock(), &path)
                     .context("loading committed text")
+                    .log_err()
+                    .flatten()
+            })
+            .boxed()
+    }
+
+    fn load_text_at_ref(&self, path: RepoPath, git_ref: String) -> BoxFuture<'_, Option<String>> {
+        let repo = self.repository.clone();
+        self.executor
+            .spawn(async move {
+                fn logic(
+                    repo: &git2::Repository,
+                    path: &RepoPath,
+                    git_ref: &str,
+                ) -> Result<Option<String>> {
+                    let obj = repo
+                        .revparse_single(git_ref)?;
+                    let commit = obj.peel_to_commit()?;
+                    let tree = commit.tree()?;
+                    if path.is_empty() {
+                        return Err(anyhow!("empty path"));
+                    }
+                    let Some(entry) = tree.get_path(path.as_std_path()).ok() else {
+                        return Ok(None);
+                    };
+                    if entry.filemode() == i32::from(git2::FileMode::Link) {
+                        return Ok(None);
+                    }
+                    let content = repo.find_blob(entry.id())?.content().to_owned();
+                    Ok(String::from_utf8(content).ok())
+                }
+
+                logic(&repo.lock(), &path, &git_ref)
+                    .context("loading text at ref")
                     .log_err()
                     .flatten()
             })

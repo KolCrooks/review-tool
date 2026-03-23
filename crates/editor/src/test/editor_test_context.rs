@@ -755,6 +755,7 @@ pub fn assert_state_with_diff(
                 Some(DiffHunkStatusKind::Added) => "+ ",
                 Some(DiffHunkStatusKind::Deleted) => "- ",
                 Some(DiffHunkStatusKind::Modified) => unreachable!(),
+                Some(DiffHunkStatusKind::Renamed) => "→ ",
                 None => {
                     if has_diff {
                         "  "

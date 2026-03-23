@@ -13,6 +13,7 @@ use gpui::{
 use language::LanguageRegistry;
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use project::Project;
+use review_session::ActiveReview;
 use std::path::Path;
 use std::sync::Arc;
 use ui::{prelude::*, Avatar, Button, ButtonStyle, Color, Icon, IconName, IconSize,
@@ -23,39 +24,17 @@ use workspace::{Item, Workspace};
 
 actions!(pr_detail, [OpenPrDetail, EndReview]);
 
-/// Global state tracking the currently active PR review.
-/// Set when a PR is checked out for review, cleared when review ends.
-/// Title bar and other UI components can read this to show review status.
-pub struct ActiveReview {
-    pub pr_number: u64,
-    pub pr_title: String,
-    pub repo_name: String,
-    pub previous_branch: Option<String>,
-    pub working_dir: Arc<Path>,
-}
-
-impl gpui::Global for ActiveReview {}
-
-impl ActiveReview {
-    pub fn get(cx: &App) -> Option<&Self> {
-        cx.try_global::<Self>()
-    }
-
-    pub fn is_active(cx: &App) -> bool {
-        cx.try_global::<Self>().is_some()
-    }
-}
-
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
-        workspace.register_action(|_workspace, _: &EndReview, window, cx| {
-            end_review(window, cx);
+        workspace.register_action(|workspace, _: &EndReview, window, cx| {
+            let project = workspace.project().clone();
+            end_review(&project, window, cx);
         });
     })
     .detach();
 }
 
-fn end_review(window: &mut Window, cx: &mut App) {
+fn end_review(project: &Entity<Project>, window: &mut Window, cx: &mut App) {
     let Some(review) = cx.try_global::<ActiveReview>() else {
         return;
     };
@@ -63,6 +42,14 @@ fn end_review(window: &mut Window, cx: &mut App) {
     let working_dir = review.working_dir.clone();
 
     cx.remove_global::<ActiveReview>();
+
+    // Clear the review diff base so buffers revert to normal HEAD diffs
+    project.update(cx, |project, cx| {
+        project.git_store().update(cx, |git_store, cx| {
+            git_store.set_review_diff_base_ref(None);
+            cx.notify();
+        });
+    });
 
     if let Some(branch) = previous_branch {
         window
@@ -818,12 +805,13 @@ impl PrDetailView {
         // End any existing review for a different PR first
         if let Some(existing) = ActiveReview::get(cx) {
             if existing.pr_number != self.pull_request.number {
-                end_review(window, cx);
+                end_review(&self.project, window, cx);
             }
         }
 
         let pr_number = self.pull_request.number;
         let head_ref = self.pull_request.head.ref_name.clone();
+        let base_ref = self.pull_request.base.ref_name.clone();
 
         let working_dir = self.working_directory(cx);
         let Some(working_dir) = working_dir else {
@@ -839,62 +827,138 @@ impl PrDetailView {
         let workspace = self.workspace.clone();
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            if let Err(error) = check_worktree_clean(&working_dir).await {
+            let current_branch = get_current_branch(&working_dir).await.ok();
+            let expected_branch = format!("pr-{}", pr_number);
+            let already_on_pr_branch = current_branch
+                .as_deref()
+                .is_some_and(|b| b == expected_branch);
+
+            // If we're already on the PR branch (e.g. after app restart),
+            // skip the fetch+checkout and go straight to setting up the review.
+            if !already_on_pr_branch {
+                if let Err(error) = check_worktree_clean(&working_dir).await {
+                    this.update(cx, |view, cx| {
+                        view.checkout_state = CheckoutState::Error(error.to_string());
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+
+                let fetch_result =
+                    fetch_pr_branch(&working_dir, pr_number, &head_ref, &base_ref).await;
+
+                if let Err(error) = fetch_result {
+                    this.update(cx, |view, cx| {
+                        view.checkout_state =
+                            CheckoutState::Error(format!("Fetch failed: {}", error));
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+
                 this.update(cx, |view, cx| {
-                    view.checkout_state = CheckoutState::Error(error.to_string());
+                    view.checkout_state = CheckoutState::CheckingOut;
                     cx.notify();
                 })
                 .ok();
-                return;
+
+                let checkout_result = checkout_branch(&working_dir, &expected_branch).await;
+
+                if let Err(error) = checkout_result {
+                    this.update(cx, |view, cx| {
+                        view.checkout_state =
+                            CheckoutState::Error(format!("Checkout failed: {}", error));
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
             }
 
-            let previous_branch = get_current_branch(&working_dir).await.ok();
+            let previous_branch = if already_on_pr_branch {
+                None
+            } else {
+                current_branch
+            };
 
-            let fetch_result = fetch_pr_branch(&working_dir, pr_number, &head_ref).await;
+            // Set up review session immediately so the UI updates right away.
+            // Comments are fetched in the background and injected when ready.
+            let comment_fetch_params = this
+                .update(cx, |view, cx| {
+                    view.checkout_state = CheckoutState::ReviewActive;
 
-            if let Err(error) = fetch_result {
-                this.update(cx, |view, cx| {
-                    view.checkout_state =
-                        CheckoutState::Error(format!("Fetch failed: {}", error));
+                    let review_base = format!(
+                        "origin/{}",
+                        view.pull_request.base.ref_name
+                    );
+
+                    cx.set_global(ActiveReview {
+                        pr_number: view.pull_request.number,
+                        pr_title: view.pull_request.title.clone(),
+                        repo_name: format!("{}/{}", view.repo_info.owner, view.repo_info.repo),
+                        head_sha: view.pull_request.head.sha.clone(),
+                        base_ref: view.pull_request.base.ref_name.clone(),
+                        previous_branch: previous_branch.clone(),
+                        working_dir: working_dir.clone(),
+                        review_comments: Vec::new(),
+                        repo_info: view.repo_info.clone(),
+                        github_client: view.github_client.clone(),
+                    });
+
+                    // Set the diff base so individual file buffers show the PR
+                    // diff (against merge-base) instead of the HEAD diff.
+                    let workspace_handle = view.workspace.upgrade();
+                    if let Some(workspace) = workspace_handle {
+                        let project = workspace.read(cx).project().clone();
+                        project.update(cx, |project, cx| {
+                            project.git_store().update(cx, |git_store, cx| {
+                                git_store.set_review_diff_base_ref(Some(review_base));
+                                cx.notify();
+                            });
+                        });
+                    }
+
                     cx.notify();
+
+                    (
+                        view.github_client.clone(),
+                        view.repo_info.clone(),
+                        view.pull_request.number,
+                    )
                 })
                 .ok();
-                return;
-            }
 
-            this.update(cx, |view, cx| {
-                view.checkout_state = CheckoutState::CheckingOut;
-                cx.notify();
-            })
-            .ok();
-
-            let local_branch = format!("pr-{}", pr_number);
-            let checkout_result = checkout_branch(&working_dir, &local_branch).await;
-
-            if let Err(error) = checkout_result {
-                this.update(cx, |view, cx| {
-                    view.checkout_state =
-                        CheckoutState::Error(format!("Checkout failed: {}", error));
-                    cx.notify();
-                })
-                .ok();
-                return;
-            }
-
-            this.update(cx, |view, cx| {
-                view.checkout_state = CheckoutState::ReviewActive;
-
-                cx.set_global(ActiveReview {
-                    pr_number: view.pull_request.number,
-                    pr_title: view.pull_request.title.clone(),
-                    repo_name: format!("{}/{}", view.repo_info.owner, view.repo_info.repo),
-                    previous_branch: previous_branch.clone(),
-                    working_dir: working_dir.clone(),
+            // Start fetching review comments on a background thread while
+            // we wait for the worktree scan to finish (runs concurrently).
+            let comment_task = comment_fetch_params.map(|(client, repo, pr_num)| {
+                let task = cx.background_spawn(async move {
+                    client.list_review_comments(&repo, pr_num).await
                 });
+                (task, pr_num)
+            });
 
-                cx.notify();
-            })
-            .ok();
+            // Wait for the worktree to finish processing file changes from
+            // the checkout before opening the diff view. Without this, the
+            // diff view triggers buffer loads that compete with the hundreds
+            // of buffer reloads/reparses already in flight, causing multi-
+            // second UI hangs on large repos.
+            let scan_complete = this
+                .update(cx, |view, cx| {
+                    let project = view.project.read(cx);
+                    project
+                        .visible_worktrees(cx)
+                        .next()
+                        .map(|wt| wt.read(cx).as_local().map(|local| local.scan_complete()))
+                        .flatten()
+                })
+                .ok()
+                .flatten();
+
+            if let Some(scan_future) = scan_complete {
+                scan_future.await;
+            }
 
             if let Some(workspace) = workspace.upgrade() {
                 workspace
@@ -905,6 +969,28 @@ impl PrDetailView {
                         );
                     })
                     .ok();
+            }
+
+            // Wait for comment fetch to complete and inject into the review.
+            if let Some((task, pr_num)) = comment_task {
+                match task.await {
+                    Ok(comments) => {
+                        log::info!(
+                            "Fetched {} review comments for PR #{}",
+                            comments.len(),
+                            pr_num
+                        );
+                        cx.update(|_window, cx| {
+                            if ActiveReview::is_active(cx) {
+                                cx.global_mut::<ActiveReview>().review_comments = comments;
+                            }
+                        })
+                        .ok();
+                    }
+                    Err(error) => {
+                        log::warn!("Failed to fetch review comments: {}", error);
+                    }
+                }
             }
         });
 
@@ -963,12 +1049,14 @@ async fn fetch_pr_branch(
     working_dir: &Path,
     pr_number: u64,
     head_ref: &str,
+    base_ref: &str,
 ) -> anyhow::Result<()> {
     let local_branch = format!("pr-{}", pr_number);
-    let refspec = format!("+pull/{}/head:{}", pr_number, local_branch);
+    let pr_refspec = format!("+pull/{}/head:{}", pr_number, local_branch);
 
     log::info!(
-        "Fetching PR #{} ({}) into branch {}",
+        "Fetching base branch ({}) and PR #{} ({}) into branch {}",
+        base_ref,
         pr_number,
         head_ref,
         local_branch
@@ -977,7 +1065,8 @@ async fn fetch_pr_branch(
     let output = util::command::Command::new("git")
         .arg("fetch")
         .arg("origin")
-        .arg(&refspec)
+        .arg(&pr_refspec)
+        .arg(base_ref)
         .current_dir(working_dir)
         .output()
         .await

@@ -3,14 +3,16 @@ mod pr_panel_settings;
 use anyhow::Context as _;
 use chrono::Utc;
 use db::kvp::KeyValueStore;
+use editor::Editor;
 use fs::Fs;
 use github_api::{GitHubApiClient, PullRequest, RepoInfo, ReviewStatusSummary};
-use pr_detail::PrDetailView;
 use gpui::{
     actions, px, Action, App, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, IntoElement, KeyDownEvent, Pixels, Render, SharedString, Styled, Task,
-    WeakEntity, Window,
+    Focusable, IntoElement, KeyDownEvent, Pixels, Render, SharedString, Styled, Subscription,
+    Task, WeakEntity, Window,
 };
+use panel::PanelHeader;
+use pr_detail::PrDetailView;
 use pr_panel_settings::PrPanelSettings;
 use project::Project;
 use serde::{Deserialize, Serialize};
@@ -85,10 +87,11 @@ pub struct PrPanel {
     error_message: Option<String>,
     filter: PrFilter,
     sort: PrSort,
-    search_query: String,
+    filter_editor: Entity<Editor>,
 
     refresh_task: Option<Task<()>>,
     auto_refresh_task: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl PrPanel {
@@ -127,7 +130,7 @@ impl PrPanel {
 
     fn new(
         workspace: &mut Workspace,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Entity<Self> {
         let project = workspace.project().clone();
@@ -138,6 +141,22 @@ impl PrPanel {
         cx.new(|cx| {
             let focus_handle = cx.focus_handle();
             let github_client = Arc::new(GitHubApiClient::new(http_client));
+
+            let filter_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Filter PRs…", window, cx);
+                editor
+            });
+
+            let filter_subscription = cx.subscribe_in(
+                &filter_editor,
+                window,
+                |_this: &mut Self, _, event, _, cx| {
+                    if let editor::EditorEvent::BufferEdited = event {
+                        cx.notify();
+                    }
+                },
+            );
 
             Self {
                 width: None,
@@ -153,9 +172,10 @@ impl PrPanel {
                 error_message: None,
                 filter: PrFilter::All,
                 sort: PrSort::RecentlyUpdated,
-                search_query: String::new(),
+                filter_editor,
                 refresh_task: None,
                 auto_refresh_task: None,
+                _subscriptions: vec![filter_subscription],
             }
         })
     }
@@ -303,13 +323,18 @@ impl PrPanel {
         self.auto_refresh_task = Some(task);
     }
 
-    fn filtered_pull_requests(&self) -> Vec<&PrWithReviewStatus> {
+    fn search_query(&self, cx: &App) -> String {
+        self.filter_editor.read(cx).text(cx)
+    }
+
+    fn filtered_pull_requests(&self, cx: &App) -> Vec<&PrWithReviewStatus> {
+        let search_query = self.search_query(cx);
         let mut result: Vec<&PrWithReviewStatus> = self
             .pull_requests
             .iter()
             .filter(|pr_status| {
-                if !self.search_query.is_empty() {
-                    let query = self.search_query.to_lowercase();
+                if !search_query.is_empty() {
+                    let query = search_query.to_lowercase();
                     let title_match =
                         pr_status.pull_request.title.to_lowercase().contains(&query);
                     let number_match =
@@ -417,7 +442,7 @@ impl PrPanel {
     }
 
     fn render_pr_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let filtered = self.filtered_pull_requests();
+        let filtered = self.filtered_pull_requests(cx);
 
         if filtered.is_empty() && !self.loading {
             return v_flex()
@@ -523,7 +548,11 @@ impl PrPanel {
             )
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let pr_count = self.pull_requests.len();
 
         let sort_label = match self.sort {
@@ -535,9 +564,8 @@ impl PrPanel {
         v_flex()
             .gap_0p5()
             .child(
-                h_flex()
+                self.panel_header_container(window, cx)
                     .px_2()
-                    .py_1()
                     .justify_between()
                     .child(
                         h_flex()
@@ -559,7 +587,10 @@ impl PrPanel {
                             .child(
                                 ui::IconButton::new("cycle-sort", IconName::ArrowDown)
                                     .icon_size(IconSize::Small)
-                                    .tooltip(Tooltip::text(format!("Sort: {} (click to change)", sort_label)))
+                                    .tooltip(Tooltip::text(format!(
+                                        "Sort: {} (click to change)",
+                                        sort_label
+                                    )))
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.sort = match this.sort {
                                             PrSort::RecentlyUpdated => PrSort::Newest,
@@ -583,7 +614,7 @@ impl PrPanel {
     }
 
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_query = !self.search_query.is_empty();
+        let has_query = !self.search_query(cx).is_empty();
 
         h_flex()
             .px_2()
@@ -604,27 +635,17 @@ impl PrPanel {
                             .size(IconSize::Small)
                             .color(Color::Muted),
                     )
-                    .child(
-                        Label::new(if has_query {
-                            self.search_query.clone()
-                        } else {
-                            "Filter PRs…".into()
-                        })
-                        .size(LabelSize::Small)
-                        .color(if has_query {
-                            Color::Default
-                        } else {
-                            Color::Muted
-                        }),
-                    ),
+                    .child(self.filter_editor.clone()),
             )
             .when(has_query, |el| {
                 el.child(
                     ui::IconButton::new("clear-search", IconName::Close)
                         .icon_size(IconSize::XSmall)
                         .tooltip(Tooltip::text("Clear search"))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.search_query.clear();
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.filter_editor.update(cx, |editor, cx| {
+                                editor.clear(window, cx);
+                            });
                             cx.notify();
                         })),
                 )
@@ -764,11 +785,13 @@ impl Focusable for PrPanel {
     }
 }
 
+impl PanelHeader for PrPanel {}
+
 impl EventEmitter<PanelEvent> for PrPanel {}
 
 impl Render for PrPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let header = self.render_header(cx).into_any_element();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = self.render_header(window, cx).into_any_element();
 
         let body = if self.loading && self.pull_requests.is_empty() {
             self.render_loading().into_any_element()
@@ -785,7 +808,7 @@ impl Render for PrPanel {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let keystroke = &event.keystroke;
                 if keystroke.key == "up" {
-                    let count = this.filtered_pull_requests().len();
+                    let count = this.filtered_pull_requests(cx).len();
                     if count > 0 {
                         let current = this.selected_index.unwrap_or(0);
                         this.selected_index =
@@ -793,7 +816,7 @@ impl Render for PrPanel {
                         cx.notify();
                     }
                 } else if keystroke.key == "down" {
-                    let count = this.filtered_pull_requests().len();
+                    let count = this.filtered_pull_requests(cx).len();
                     if count > 0 {
                         let current = this.selected_index.unwrap_or(0);
                         this.selected_index = Some((current + 1) % count);
@@ -801,30 +824,18 @@ impl Render for PrPanel {
                     }
                 } else if keystroke.key == "enter" {
                     if let Some(index) = this.selected_index {
-                        let filtered = this.filtered_pull_requests();
+                        let filtered = this.filtered_pull_requests(cx);
                         if let Some(pr_status) = filtered.get(index) {
                             let pr_number = pr_status.pull_request.number;
                             this.fetch_reviews_for_pr(pr_number, window, cx);
                             this.open_pr_detail(pr_number, window, cx);
                         }
                     }
-                } else if keystroke.key == "backspace"
-                    && !keystroke.modifiers.platform
-                    && !keystroke.modifiers.control
-                {
-                    this.search_query.pop();
+                } else if keystroke.key == "escape" && !this.search_query(cx).is_empty() {
+                    this.filter_editor.update(cx, |editor, cx| {
+                        editor.clear(window, cx);
+                    });
                     cx.notify();
-                } else if keystroke.key == "escape" && !this.search_query.is_empty() {
-                    this.search_query.clear();
-                    cx.notify();
-                } else if let Some(key_char) = &keystroke.key_char {
-                    if !keystroke.modifiers.platform
-                        && !keystroke.modifiers.control
-                        && !keystroke.modifiers.alt
-                    {
-                        this.search_query.push_str(key_char);
-                        cx.notify();
-                    }
                 }
             }))
             .flex()

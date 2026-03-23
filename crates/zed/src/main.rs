@@ -645,6 +645,7 @@ fn main() {
         diagnostics::init(cx);
 
         workspace::init(app_state.clone(), cx);
+        title_bar::init(cx);
         ui_prompt::init(cx);
 
         go_to_line::init(cx);
@@ -655,6 +656,7 @@ fn main() {
         project_panel::init(cx);
         pr_detail::init(cx);
         pr_panel::init(cx);
+        review_tour::init(cx);
         outline_panel::init(cx);
         snippets_ui::init(cx);
         search::init(cx);
