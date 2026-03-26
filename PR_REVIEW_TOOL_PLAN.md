@@ -422,11 +422,12 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [x] `ActiveReview` global state (lightweight — tracks PR number, title, repo name)
   - [x] `ActiveReview` tracks previous branch and working dir for restoration
   - [x] `ActiveReview` stores review comments, GitHub client, repo info
+  - [x] `ActiveReview.base_ref` tracks PR base branch (e.g. "main") for merge-base diff computation
   - [x] `CommentThread` type with thread grouping by `in_reply_to_id`
   - [x] Helper methods: `comment_threads_for_path`, `commented_file_paths`, `thread_count`
   - [ ] Full `ReviewSession` entity with diff mode, tour state
   - [ ] Emit events on session start/end/update
-  - [x] `EndReview` action clears global state and switches back to previous branch
+  - [x] `EndReview` action clears global state, switches back to previous branch, and clears diff base override
   - [x] Title bar "End Review" button dispatches action
 - [x] Implement checkout flow (basic)
   - [x] `git fetch origin pull/{n}/head:pr-{n} <base_ref>` + `git checkout pr-{n}` (fetches both PR head and base branch in one round-trip)
@@ -437,7 +438,8 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [x] Error display for network/fetch/checkout failures
   - [x] After checkout: open `ProjectDiff` via `BranchDiff` action
   - [x] Show "Reviewing PR #N" in title bar (via `ActiveReview` global)
-  - [ ] Open AI Tour panel (once Feature 4 exists)
+  - [x] Skip fetch+checkout when already on the PR branch (e.g. after app restart) — detects `pr-{n}` branch and goes straight to review session setup
+  - [x] Open AI Tour panel on review start (tour auto-generates from sem diff + LLM)
 
 ### Phase 3 — Inline Comments (Read Path) ✅ DONE (core)
 
@@ -498,10 +500,13 @@ The main work is bridging the existing local comment system to GitHub's API.
 
 - [x] Create `crates/review_llm/` crate
   - [x] Minimal LLM client: single-provider HTTP calls (Anthropic Claude Messages API)
-  - [x] Tour prompt builder from PR metadata + sem diff entities
+  - [x] Tour prompt builder from PR metadata + sem diff entities + full unified git diff
+  - [x] Explicit "Changed Files" list in prompt with CRITICAL instruction to use exact paths
   - [x] JSON response parsing with markdown fence stripping
-  - [x] Auth via `ANTHROPIC_API_KEY` environment variable
-  - [x] Unit tests (5 tests: JSON extraction, prompt building, step parsing)
+  - [x] Post-processing path validation: snaps hallucinated LLM paths to real changed files via filename match, stem match (catches .go→.rs), longest suffix, directory overlap
+  - [x] Auth via OS keychain (`https://api.anthropic.com`) with `ANTHROPIC_API_KEY` env var fallback
+  - [x] Structured Anthropic API error parsing (shows actual error message, not raw JSON)
+  - [x] Unit tests (7 tests: JSON extraction, prompt building, step parsing, path fixup)
   - [ ] Support OpenAI API as alternative provider
   - [ ] Streaming response support (currently waits for full response)
   - [ ] Settings: `review_tool.llm_provider`, `review_tool.api_key`, `review_tool.model`
@@ -509,9 +514,10 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [x] Implement `Panel` trait (position: Right, priority: 2)
   - [x] Implement `PanelHeader` trait
   - [x] On review session start:
-    - [x] Compute sem diff independently via git commands on background thread
-    - [x] Build prompt with sem output + PR title
-    - [x] Send to Anthropic API → parse into `TourStep` list
+    - [x] Compute sem diff AND unified git diff via git commands on background thread
+    - [x] Build prompt with sem output + git diff + PR title + exact file list
+    - [x] Send to Anthropic API → parse into `TourStep` list with path validation
+  - [x] Diff computed against `origin/<base_ref>` merge-base (not HEAD, which would be empty after checkout)
   - [x] Tour step UI: numbered list with step number badge, title, file path
   - [x] Click step → navigate editor to file at line via `open_abs_path` + `go_to_singleton_buffer_point`
   - [x] "Next" / "Previous" navigation buttons with arrow icons
@@ -521,7 +527,7 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [x] Loading states: "Computing semantic diff..." and "Generating tour..."
   - [x] "Regenerate Tour" button
   - [x] Error state with retry button if LLM call fails
-  - [x] "API Key Required" state when ANTHROPIC_API_KEY not set
+  - [x] "API Key Required" state when `ANTHROPIC_API_KEY` not set and no keychain key found
   - [x] Panel icon (`Sparkle`) only appears during active review
   - [x] Icon label shows step progress (e.g., "3/7") or "..." while generating
   - [x] Register panel in `zed.rs::initialize_panels()` and `main.rs` init
@@ -600,14 +606,32 @@ The main work is bridging the existing local comment system to GitHub's API.
   - [x] `ctrl+shift+t` → toggle AI tour panel focus (macOS + Linux keymaps)
   - [x] `cmd+]` / `cmd+[` → next/previous tour step (macOS), `ctrl+]` / `ctrl+[` (Linux)
   - [ ] `cmd+shift+c` → add inline comment at cursor
+- [x] API Key Settings UI
+  - [x] Implemented provider setup page in `settings_ui/pages/edit_prediction_provider_setup.rs`
+  - [x] `ApiKeyTracker` entity tracks keychain/env-var credential status asynchronously via `use_keyed_state`
+  - [x] Shows Anthropic section: icon, description, API key input or "configured" card
+  - [x] Four states: Loading, FromEnvVar (disabled reset), Configured (with reset), NotConfigured (input field)
+  - [x] Writes to OS keychain at `https://api.anthropic.com` with username `"Bearer"` (compatible with Zed's standard credential storage)
+  - [x] Reset button deletes keychain entry
+  - [x] Uses existing `SettingsInputField` and `ConfiguredApiCard` components
+  - [x] Page renamed from "Configure Providers" to "Configure API Keys" with review-tool-specific description
 - [ ] Settings schema
-  - [ ] `review_tool.github_token` (or env var)
   - [ ] `review_tool.auto_refresh_interval` (seconds)
   - [ ] `review_tool.default_diff_mode` (git/semantic)
   - [ ] `review_tool.llm_provider` (anthropic/openai)
-  - [ ] `review_tool.llm_api_key`
   - [ ] `review_tool.llm_model`
   - [ ] `review_tool.tour_auto_generate` (bool)
+- [x] Individual file diff views during review
+  - [x] `GitStore.review_diff_base_ref` field: when set, `open_uncommitted_diff` diffs against the merge-base ref (e.g. `origin/main`) instead of HEAD
+  - [x] `GitRepository::load_text_at_ref(path, ref)` trait method added to git backend (resolves ref to commit tree, loads blob)
+  - [x] Implemented in `RealGitRepository` via libgit2 and stubbed in `FakeGitRepository`
+  - [x] `set_review_diff_base_ref()` on GitStore clears cached diffs for recomputation
+  - [x] `pr_detail::start_checkout` sets `review_diff_base_ref` to `origin/<base_branch>` when starting a review
+  - [x] `pr_detail::end_review` clears `review_diff_base_ref` to restore normal HEAD diffs
+  - [x] Individual file editors auto-expand all diff hunks during review (full inline diff view, not just gutter bars) via `set_expand_all_diff_hunks` in `update_uncommitted_diff_for_buffer`
+  - [x] Inline PR review comments injected into individual file editors via `BufferDiffChanged` subscription in `git_ui::init`
+  - [x] Review comment "+" gutter button enabled on all editors during active review via `set_show_diff_review_button(true)`
+  - [x] Comments injected using existing `InlineCommentBlocks::collect/insert` API (same as ProjectDiff)
 - [x] Title bar integration: show "Reviewing PR #N" with end review button
 - [ ] Status bar: review session indicator with quick actions
 - [ ] Notification when new comments arrive on active PR
@@ -617,7 +641,10 @@ The main work is bridging the existing local comment system to GitHub's API.
 - [x] Performance: lazy-load review status on click, reduced page size
 - [x] Performance: debounced `ProjectDiff` refresh — at most one refresh task in flight at a time, preventing overlapping buffer reload storms during branch checkout
 - [x] Fix: `BlockMap::sync` subtraction overflow panic — entity header injection deferred via `cx.defer_in` with empty-buffer guard to avoid stale anchors during excerpt rebuilds
+- [x] Fix: Tour generation empty diff — was using `merge-base HEAD HEAD` (same commit) after checkout; fixed to use `merge-base HEAD origin/<base_ref>`
+- [x] Fix: Re-review after app restart — skip fetch+checkout when already on `pr-N` branch, go straight to review session
 - [x] Tests for GitHub API client (4 tests)
+- [x] Tests for LLM tour generation (7 tests: parsing, path fixup, prompt building)
 - [ ] Tests for PR panel
 - [ ] Tests for review session lifecycle
 - [ ] Tests for comment sync
